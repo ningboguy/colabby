@@ -1,0 +1,256 @@
+models:
+  - slug: glm-5.3-flash-2.51bpw
+    name: GLM-5.3-Flash Uncensored (2.51 bpw EXL3)
+    hf_repo: MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3
+    engine: maya
+    recommended_gpu: G4
+    size_gb: 98.1
+    min_vram_gb: 96
+    default_ctx: 131072
+    max_ctx: 262144
+    storage_policy: drive_cached
+    description: Speed pick (~102 tok/s on Colab G4 RTX PRO 6000 Blackwell 96GB with DFlash2 + k8v4 KV).
+    engine_config:
+      quant_tier: "2.51"
+      spec_min_p: 0.95
+      drafter_repo: Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
+      drafter_file: GLM-5.3-Flash-DFlash2-Q4_K_M.gguf
+
+  - slug: glm-5.3-flash-3.05bpw
+    name: GLM-5.3-Flash Uncensored (3.05 bpw EXL3)
+    hf_repo: MikeRoz/GLM-5.3-Flash-Uncensored-3.05bpw-h6-exl3
+    engine: maya
+    recommended_gpu: G4
+    size_gb: 117.5
+    min_vram_gb: 96
+    default_ctx: 131072
+    max_ctx: 262144
+    storage_policy: drive_cached
+    description: Balanced quality/speed (~89-95 tok/s on Colab G4 with DFlash2 speculative decoding).
+    engine_config:
+      quant_tier: "3.05"
+      spec_min_p: 0.90
+      drafter_repo: Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
+      drafter_file: GLM-5.3-Flash-DFlash2-Q4_K_M.gguf
+
+  - slug: glm-5.3-flash-4.05bpw
+    name: GLM-5.3-Flash Uncensored (4.05 bpw EXL3)
+    hf_repo: MikeRoz/GLM-5.3-Flash-Uncensored-4.05bpw-h6-exl3
+    engine: maya
+    recommended_gpu: G4
+    size_gb: 153.8
+    min_vram_gb: 96
+    default_ctx: 131072
+    max_ctx: 262144
+    storage_policy: drive_cached
+    description: Q4-class quality (~71.8 tok/s on Colab G4 with DFlash2 + k8v4 KV).
+    engine_config:
+      quant_tier: "4.05"
+      spec_min_p: 0.95
+      drafter_repo: Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
+      drafter_file: GLM-5.3-Flash-DFlash2-Q4_K_M.gguf
+
+  - slug: qwen3-32b-q4km
+    name: Qwen3 32B (Q4_K_M GGUF)
+    hf_repo: Qwen/Qwen3-32B-GGUF
+    engine: llamacpp
+    recommended_gpu: L4
+    size_gb: 19.8
+    min_vram_gb: 24
+    default_ctx: 16384
+    max_ctx: 131072
+    storage_policy: drive_cached
+    description: General reasoning & tool-calling 32B GGUF sized comfortably for Colab L4 (24 GB).
+    engine_config:
+      gguf_pattern: "*Q4_K_M*.gguf"
+
+  - slug: deepseek-r1-distill-qwen-32b-q4km
+    name: DeepSeek-R1-Distill-Qwen-32B (Q4_K_M GGUF)
+    hf_repo: bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF
+    engine: llamacpp
+    recommended_gpu: L4
+    size_gb: 19.9
+    min_vram_gb: 24
+    default_ctx: 16384
+    max_ctx: 131072
+    storage_policy: drive_cached
+    description: Reasoning-focused 32B distill GGUF for Colab L4 or A100.
+    engine_config:
+      gguf_pattern: "*Q4_K_M*.gguf"
+
+  - slug: qwen3-coder-30b-a3b-q4km
+    name: Qwen3-Coder 30B-A3B MoE (Q4_K_M GGUF)
+    hf_repo: unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF
+    engine: llamacpp
+    recommended_gpu: L4
+    size_gb: 18.5
+    min_vram_gb: 24
+    default_ctx: 32768
+    max_ctx: 262144
+    storage_policy: drive_cached
+    description: Fast sparse MoE coding model (3B active params) for agent harnesses on Colab L4.
+    engine_config:
+      gguf_pattern: "*Q4_K_M*.gguf"
+
+  - slug: qwen3-32b-fp8-vllm
+    name: Qwen3 32B (FP8 vLLM)
+    hf_repo: Qwen/Qwen3-32B-FP8
+    engine: vllm
+    recommended_gpu: G4
+    size_gb: 34.0
+    min_vram_gb: 40
+    default_ctx: 65536
+    max_ctx: 131072
+    storage_policy: drive_cached
+    description: High-throughput FP8 serving via vLLM on Colab A100 or G4.
+    engine_config:
+      quantization: fp8
+
+  - slug: flux1-schnell-fp8
+    name: FLUX.1-schnell (FP8 ComfyUI)
+    hf_repo: Comfy-Org/flux1-schnell
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 16.1
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Fast 4-step FLUX.1-schnell FP8 checkpoint (16.1 GiB) for Text-to-Image on Colab L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: checkpoints
+          hf_repo: Comfy-Org/flux1-schnell
+          filename: flux1-schnell-fp8.safetensors
+
+  - slug: flux1-dev-fp8
+    name: FLUX.1-dev (FP8 ComfyUI)
+    hf_repo: Comfy-Org/flux1-dev
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 16.9
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: High-quality 20-step FLUX.1-dev FP8 checkpoint for Text-to-Image & Image-to-Image on L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: checkpoints
+          hf_repo: Comfy-Org/flux1-dev
+          filename: flux1-dev-fp8.safetensors
+
+  - slug: ltx-video-2b
+    name: LTX-Video 2B (v0.9.5 ComfyUI)
+    hf_repo: Lightricks/LTX-Video
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 10.5
+    min_vram_gb: 16
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Fast Text-to-Video & Image-to-Video generation with T5-XXL FP8 encoder on Colab T4/L4.
+    engine_config:
+      weights:
+        - subfolder: checkpoints
+          hf_repo: Lightricks/LTX-Video
+          filename: ltx-video-2b-v0.9.5.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/ltx-2
+          filename: t5xxl_fp8_e4m3fn_scaled.safetensors
+
+  - slug: wan21-t2v-1.3b
+    name: Wan 2.1 T2V 1.3B (ComfyUI)
+    hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 9.5
+    min_vram_gb: 16
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Lightweight Wan 2.1 1.3B Text-to-Video diffusion model with UMT5-XXL FP8 and Wan VAE.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/vae/wan_2.1_vae.safetensors
+
+  - slug: wan21-i2v-14b-fp8
+    name: Wan 2.1 I2V 14B 480p (FP8 ComfyUI)
+    hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 22.5
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: High-fidelity Wan 2.1 14B FP8 Image-to-Video model with CLIP Vision and Wan VAE for L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/diffusion_models/wan2.1_i2v_480p_14B_fp8_e4m3fn.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/vae/wan_2.1_vae.safetensors
+        - subfolder: clip_vision
+          hf_repo: Comfy-Org/Wan_2.1_ComfyUI_repackaged
+          filename: split_files/clip_vision/clip_vision_h.safetensors
+
+  - slug: krea2-turbo-fp8
+    name: Krea-2 Turbo (FP8 · ZH/EN ComfyUI)
+    hf_repo: Comfy-Org/Krea-2
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 17.4
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Fast 8-step Krea-2 Turbo FP8 with Qwen3-VL 4B text encoder (native Chinese + English prompts) on L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Krea-2
+          filename: diffusion_models/krea2_turbo_fp8_scaled.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Krea-2
+          filename: text_encoders/qwen3vl_4b_fp8_scaled.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Krea-2
+          filename: vae/qwen_image_vae.safetensors
+
+  - slug: krea2-raw-fp8
+    name: Krea-2 Raw (FP8 · Best for LoRAs · ZH/EN)
+    hf_repo: Comfy-Org/Krea-2
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 17.4
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Base Krea-2 Raw FP8 checkpoint with Qwen3-VL 4B (Chinese + English) designed for Krea-2 LoRAs on L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Krea-2
+          filename: diffusion_models/krea2_raw_fp8_scaled.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Krea-2
+          filename: text_encoders/qwen3vl_4b_fp8_scaled.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Krea-2
+          filename: vae/qwen_image_vae.safetensors

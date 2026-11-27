@@ -1,0 +1,292 @@
+"""Tests for Maya, llama.cpp, and vLLM remote launch script generation."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import re
+
+import pytest
+
+from colabby.config import Settings
+from colabby.db import Database
+from colabby.drive.prep_worker import PrepWorker
+from colabby.drive.vault import DriveVault
+from colabby.engines.base import get_engine_runner
+from colabby.schemas import EngineType, GpuTier, ModelRecord, StoragePolicy
+
+
+def _maya_model() -> ModelRecord:
+    return ModelRecord(
+        slug="glm-5.3-flash-2.51bpw",
+        name="GLM-5.3-Flash 2.51bpw",
+        hf_repo="MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3",
+        engine=EngineType.MAYA,
+        recommended_gpu=GpuTier.G4,
+        size_gb=98.1,
+        min_vram_gb=96,
+        default_ctx=131072,
+        max_ctx=262144,
+        storage_policy=StoragePolicy.DRIVE_CACHED,
+        engine_config={
+            "spec_min_p": 0.95,
+            "drafter_repo": "Anbeeld/GLM-5.3-Flash-DFlash2-GGUF",
+            "drafter_file": "GLM-5.3-Flash-DFlash2-Q4_K_M.gguf",
+        },
+    )
+
+
+def test_maya_script_131k_vs_262k_and_colab_gotchas() -> None:
+    runner = get_engine_runner(EngineType.MAYA)
+    model = _maya_model()
+
+    script_131k = runner.build_launch_script(
+        model=model,
+        context_length=131072,
+        remote_port=8090,
+        use_drive_cache=True,
+        save_to_drive=True,
+        drive_helpers_sh="# drive helpers",
+    )
+    assert "/usr/local/cuda/bin" in script_131k
+    assert "127.0.0.1:8090/v1/models" in script_131k
+    assert '"k8v4"' in script_131k
+    assert "MAYA_GLM_CPU_LANE" in script_131k
+    assert "bins/maya-sm120" in script_131k
+
+    script_262k = runner.build_launch_script(
+        model=model,
+        context_length=262144,
+        remote_port=8090,
+        use_drive_cache=False,
+        save_to_drive=False,
+        drive_helpers_sh="",
+    )
+    assert '"int8"' in script_262k
+    assert '"--kv-resident"' in script_262k
+    assert "colabby_drive_pull" not in script_262k
+
+
+def test_llamacpp_and_vllm_scripts_and_comfyui_held() -> None:
+    llama_runner = get_engine_runner(EngineType.LLAMACPP)
+    llama_model = ModelRecord(
+        slug="qwen3-32b-q4km",
+        name="Qwen3 32B",
+        hf_repo="Qwen/Qwen3-32B-GGUF",
+        engine=EngineType.LLAMACPP,
+        recommended_gpu=GpuTier.L4,
+        engine_config={"gguf_pattern": "*Q4_K_M*.gguf"},
+    )
+    llama_script = llama_runner.build_launch_script(
+        model=llama_model,
+        context_length=65536,
+        remote_port=8090,
+        use_drive_cache=True,
+        save_to_drive=True,
+        drive_helpers_sh="# helpers",
+    )
+    assert "llama-server" in llama_script
+    assert "--port 8090" in llama_script
+    assert "*Q4_K_M*.gguf" in llama_script
+    assert "ldconfig -n /content/llama.cpp/build/bin" in llama_script
+    assert "LD_LIBRARY_PATH=" in llama_script
+    assert "--cache-type-k q8_0" in llama_script
+    assert "SRV_PID=$!" in llama_script
+    assert "-ngl 99" not in llama_script
+    assert "HF_HUB_DISABLE_PROGRESS_BARS=1" in llama_script
+    assert llama_script.index('colabby_drive_pull "bins/llamacpp"') < llama_script.index(
+        "apt-get -qq update"
+    )
+
+    vllm_runner = get_engine_runner(EngineType.VLLM)
+    vllm_model = ModelRecord(
+        slug="qwen3-32b-fp8-vllm",
+        name="Qwen3 FP8",
+        hf_repo="Qwen/Qwen3-32B-FP8",
+        engine=EngineType.VLLM,
+        recommended_gpu=GpuTier.G4,
+        engine_config={"quantization": "fp8"},
+    )
+    vllm_script = vllm_runner.build_launch_script(
+        model=vllm_model,
+        context_length=65536,
+        remote_port=8090,
+        use_drive_cache=True,
+        save_to_drive=False,
+        drive_helpers_sh="# helpers",
+    )
+    assert "vllm serve" in vllm_script
+    assert "--quantization fp8" in vllm_script
+
+    comfy_runner = get_engine_runner(EngineType.COMFYUI)
+    comfy_model = ModelRecord(
+        slug="flux1-schnell-fp8",
+        name="FLUX.1-schnell",
+        hf_repo="Comfy-Org/flux1-schnell",
+        engine=EngineType.COMFYUI,
+        recommended_gpu=GpuTier.T4,
+        engine_config={
+            "weights": [
+                {
+                    "subfolder": "checkpoints",
+                    "hf_repo": "Comfy-Org/flux1-schnell",
+                    "filename": "flux1-schnell-fp8.safetensors",
+                }
+            ]
+        },
+    )
+    comfy_script = comfy_runner.build_launch_script(
+        model=comfy_model,
+        context_length=4096,
+        remote_port=8188,
+        use_drive_cache=True,
+        save_to_drive=True,
+        drive_helpers_sh="# helpers",
+    )
+    assert comfy_runner.health_path == "/system_stats"
+    assert "--port 8188" in comfy_script
+    assert "127.0.0.1:8188/system_stats" in comfy_script
+    assert "colabby_drive_pull" in comfy_script
+    assert "HF_HUB_DISABLE_PROGRESS_BARS=1" in comfy_script
+    assert "SRV_PID=$!" in comfy_script
+    assert "/content/ComfyUI/models/checkpoints" in comfy_script
+    # `--normalvram` was removed from upstream ComfyUI's argparser; default is normal VRAM.
+    assert "--normalvram" not in comfy_script
+
+
+def test_inline_python_heredocs_parse_cleanly(tmp_path: Path) -> None:
+    """Verify every embedded Python heredoc parses without SyntaxError."""
+    cfg = Settings(colabby_data_dir=str(tmp_path / "data"), gpu_real_enabled=False)
+    db = Database(cfg.db_path)
+    vault = DriveVault(
+        db=db,
+        rclone_bin="rclone",
+        remote="gdrive",
+        root_folder="Colabby",
+        gpu_real_enabled=False,
+    )
+    prep = PrepWorker(vault)
+    heredoc_re = re.compile(r"python3 - <<'PY'\n(.*?)\nPY", re.DOTALL)
+
+    samples = [
+        _maya_model(),
+        ModelRecord(
+            slug="deepseek-r1-distill-qwen-32b-q4km",
+            name="DeepSeek-R1 32B",
+            hf_repo="bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF",
+            engine=EngineType.LLAMACPP,
+            recommended_gpu=GpuTier.L4,
+            engine_config={"gguf_pattern": "*Q4_K_M*.gguf"},
+        ),
+        ModelRecord(
+            slug="qwen3-32b-fp8-vllm",
+            name="Qwen3 FP8",
+            hf_repo="Qwen/Qwen3-32B-FP8",
+            engine=EngineType.VLLM,
+            recommended_gpu=GpuTier.G4,
+        ),
+        ModelRecord(
+            slug="flux1-schnell-fp8",
+            name="FLUX.1-schnell",
+            hf_repo="Comfy-Org/flux1-schnell",
+            engine=EngineType.COMFYUI,
+            recommended_gpu=GpuTier.T4,
+            engine_config={
+                "weights": [
+                    {
+                        "subfolder": "checkpoints",
+                        "hf_repo": "Comfy-Org/flux1-schnell",
+                        "filename": "flux1-schnell-fp8.safetensors",
+                    }
+                ]
+            },
+        ),
+    ]
+
+    for model in samples:
+        runner = get_engine_runner(model.engine)
+        scripts = [
+            runner.build_launch_script(
+                model=model,
+                context_length=32768,
+                remote_port=8090,
+                use_drive_cache=True,
+                save_to_drive=True,
+                drive_helpers_sh="# helpers",
+            ),
+            prep.build_prep_script(model),
+        ]
+        for script in scripts:
+            blocks = heredoc_re.findall(script)
+            assert blocks, f"Expected inline Python block in script for {model.slug}"
+            for block in blocks:
+                ast.parse(block)
+                assert "= null" not in block, f"JSON null leaked into Python block for {model.slug}"
+
+
+def test_drive_vault_remote_helpers_include_stats_and_multithread(tmp_path: Path) -> None:
+    """Verify remote rclone helpers emit multi-thread pull flags and 5s one-line stats."""
+    cfg = Settings(colabby_data_dir=str(tmp_path / "data"), gpu_real_enabled=False)
+    db = Database(cfg.db_path)
+    vault = DriveVault(
+        db=db,
+        rclone_bin="rclone",
+        remote="gdrive",
+        root_folder="Colabby",
+        gpu_real_enabled=False,
+    )
+    helpers = vault.build_remote_sync_helpers()
+    assert "--multi-thread-streams 8" in helpers
+    assert "--multi-thread-cutoff 64M" in helpers
+    assert "--drive-chunk-size 32M --buffer-size 16M" in helpers
+    assert "--stats 5s" in helpers
+    assert "--stats-one-line" in helpers
+    assert "--stats-log-level NOTICE" in helpers
+
+
+def test_parse_transfer_progress() -> None:
+    """Verify HF download and rclone stats log lines parse into concise status details."""
+    from colabby.orchestrator import parse_transfer_progress
+
+    assert (
+        parse_transfer_progress("[download] 5.12 GiB / 19.90 GiB (25.7%) · 184.2 MiB/s · ETA 1m22s")
+        == "HF: 5.12 GiB / 19.90 GiB (25.7%) · 184.2 MiB/s · ETA 1m22s"
+    )
+    assert (
+        parse_transfer_progress("[download] Complete: 19.90 GiB in 1m50s (185.3 MiB/s)")
+        == "HF: Complete: 19.90 GiB in 1m50s (185.3 MiB/s)"
+    )
+    assert (
+        parse_transfer_progress(
+            "2026/11/26 19:00:05 NOTICE: Transferred:   1.234 GiB / 19.900 GiB, 6%, 45.123 MiB/s, ETA 6m58s"
+        )
+        == "Drive: 1.234 GiB / 19.900 GiB (6%) · 45.123 MiB/s · ETA 6m58s"
+    )
+    assert (
+        parse_transfer_progress(
+            "2026/11/27 01:00:01 NOTICE:     1.159 KiB / 16.053 GiB, 0%, 47 B/s, ETA 11y20w1d"
+        )
+        == "Drive: 1.159 KiB / 16.053 GiB (0%) · 47 B/s · ETA 11y20w1d"
+    )
+    assert (
+        parse_transfer_progress(
+            "2026/11/26 19:00:05 NOTICE: Transferred:   0 B / 0 B, -, 0 B/s, ETA -"
+        )
+        == "Drive: 0 B / 0 B · 0 B/s"
+    )
+    assert (
+        parse_transfer_progress("[llamacpp] Restoring prebuilt llama-server from Drive...") is None
+    )
+
+
+def test_metrics_sidecar_script_parses_cleanly() -> None:
+    """Verify the remote Colab metrics sidecar embeds syntactically valid Python."""
+    from colabby.engines.metrics_helper import build_metrics_sidecar_block
+
+    block = build_metrics_sidecar_block()
+    match = re.search(
+        r"cat <<'METRICS_PY' > /tmp/colabby_metrics\.py\n(.*?)\nMETRICS_PY", block, re.DOTALL
+    )
+    assert match is not None
+    ast.parse(match.group(1))
+    assert "http://127.0.0.1:8199/metrics" in block
