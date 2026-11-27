@@ -94,7 +94,9 @@ def test_llamacpp_and_vllm_scripts_and_comfyui_held() -> None:
     assert "SRV_PID=$!" in llama_script
     assert "-ngl 99" not in llama_script
     assert "HF_HUB_DISABLE_PROGRESS_BARS=1" in llama_script
-    assert llama_script.index('colabby_drive_pull "bins/llamacpp"') < llama_script.index(
+    assert "bins/llamacpp-sm$GPU_CC" in llama_script
+    assert '-DCMAKE_CUDA_ARCHITECTURES="$GPU_CC"' in llama_script
+    assert llama_script.index('colabby_drive_pull "$BIN_CACHE_KEY"') < llama_script.index(
         "apt-get -qq update"
     )
 

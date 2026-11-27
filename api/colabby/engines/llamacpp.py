@@ -64,6 +64,11 @@ set -euo pipefail
 export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 || echo unknown)"
+GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '. ' || echo 80)"
+VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d ' ' || echo 16000)"
+[ -z "$GPU_CC" ] && GPU_CC="80"
+[ -z "$VRAM_MIB" ] && VRAM_MIB="16000"
+BIN_CACHE_KEY="bins/llamacpp-sm$GPU_CC"
 echo "COLABBY_GPU=$GPU_NAME"
 
 {hf_env_sh}
@@ -79,10 +84,10 @@ for d in /content/models/*; do
 done
 
 if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
-  if colabby_drive_exists "bins/llamacpp"; then
-    echo "[llamacpp] Restoring prebuilt llama-server from Drive..."
+  if colabby_drive_exists "$BIN_CACHE_KEY"; then
+    echo "[llamacpp] Restoring prebuilt llama-server ($BIN_CACHE_KEY) from Drive..."
     mkdir -p /content/llama.cpp/build/bin
-    colabby_drive_pull "bins/llamacpp" /content/llama.cpp/build/bin
+    colabby_drive_pull "$BIN_CACHE_KEY" /content/llama.cpp/build/bin
     chmod +x /content/llama.cpp/build/bin/llama-server || true
     ldconfig -n /content/llama.cpp/build/bin || true
     for f in /content/llama.cpp/build/bin/lib*.so.1; do
@@ -100,15 +105,17 @@ if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
     apt-get -qq update
     apt-get -qq install -y cmake ninja-build build-essential libcurl4-openssl-dev
   fi
-  echo "[llamacpp] Building llama.cpp with CUDA..."
+  echo "[llamacpp] Building llama.cpp with CUDA (sm_$GPU_CC)..."
+  rm -rf /content/llama.cpp
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /content/llama.cpp
   cmake -G Ninja -S /content/llama.cpp -B /content/llama.cpp/build \\
     -DCMAKE_BUILD_TYPE=Release \\
     -DGGML_CUDA=ON \\
+    -DCMAKE_CUDA_ARCHITECTURES="$GPU_CC" \\
     -DLLAMA_BUILD_SERVER=ON \\
     -DLLAMA_BUILD_TESTS=OFF
   cmake --build /content/llama.cpp/build --target llama-server -j 16
-  colabby_drive_push /content/llama.cpp/build/bin "bins/llamacpp" || true
+  colabby_drive_push /content/llama.cpp/build/bin "$BIN_CACHE_KEY" || true
 fi
 
 {drive_model_restore}
@@ -131,15 +138,20 @@ sleep 1
 {build_metrics_sidecar_block()}
 
 export LD_LIBRARY_PATH="/content/llama.cpp/build/bin:${{LD_LIBRARY_PATH:-}}"
+MIN_VRAM_MIB={int(model.min_vram_gb) * 900}
+if [ "${{GPU_CC:-80}}" -ge 80 ] 2>/dev/null && [ "${{VRAM_MIB:-16000}}" -ge "$MIN_VRAM_MIB" ] 2>/dev/null; then
+  KV_ARGS=(--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0)
+else
+  echo "[llamacpp] Using compatible KV/Flash-Attn mode (GPU sm_$GPU_CC, VRAM ${{VRAM_MIB}} MiB)..."
+  KV_ARGS=(--flash-attn auto)
+fi
 echo "[llamacpp] Starting llama-server on 127.0.0.1:{remote_port}..."
 nohup /content/llama.cpp/build/bin/llama-server \\
   --host 127.0.0.1 \\
   --port {remote_port} \\
   -m "$GGUF_FILE" \\
   --ctx-size {context_length} \\
-  --flash-attn on \\
-  --cache-type-k q8_0 \\
-  --cache-type-v q8_0 \\
+  "${{KV_ARGS[@]}}" \\
   --alias {slug_q} \\
   > /content/llamacpp-server.log 2>&1 < /dev/null &
 SRV_PID=$!

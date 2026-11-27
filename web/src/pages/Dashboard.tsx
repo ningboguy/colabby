@@ -33,6 +33,14 @@ interface DashboardProps {
   onOpenMediaStudio?: () => void;
 }
 
+const TIER_VRAM_GB: Record<GpuTier, number> = {
+  CPU: 0,
+  T4: 16,
+  L4: 24,
+  A100: 40,
+  G4: 96,
+};
+
 export function Dashboard({
   status,
   models,
@@ -615,6 +623,23 @@ export function Dashboard({
                 />
               </div>
             </div>
+
+            {selectedModel && TIER_VRAM_GB[gpuTier] < selectedModel.min_vram_gb && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                <span>
+                  <strong>{selectedModel.name}</strong> ({selectedModel.size_gb} GiB) needs ~
+                  {selectedModel.min_vram_gb} GB VRAM, exceeding {gpuTier} (
+                  {TIER_VRAM_GB[gpuTier]} GB). Layers will offload to slow CPU RAM.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGpuTier(selectedModel.recommended_gpu)}
+                  className="rounded bg-amber-500/25 px-2 py-1 font-semibold text-amber-100 hover:bg-amber-500/40"
+                >
+                  Use {selectedModel.recommended_gpu} ({TIER_VRAM_GB[selectedModel.recommended_gpu]}GB)
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div>
