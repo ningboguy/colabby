@@ -14,4 +14,4 @@ if [ ! -f ".env" ]; then
 fi
 
 export PYTHONPATH="$ROOT_DIR/api:${PYTHONPATH:-}"
-exec "$ROOT_DIR/venv/bin/python3" -m uvicorn colabby.main:app --host 127.0.0.1 --port 8788 --reload
+exec "$ROOT_DIR/venv/bin/python3" -m uvicorn colabby.main:app --host 127.0.0.1 --port 8788 --reload --timeout-graceful-shutdown 2
