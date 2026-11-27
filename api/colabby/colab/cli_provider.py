@@ -35,6 +35,8 @@ _MISSING_SESSION_RE = re.compile(
     r"not found|no active sessions|does not exist",
     re.IGNORECASE,
 )
+_BRACKET_SESSION_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
+_HARDWARE_TIER_RE = re.compile(r"Hardware:\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
 _CLI_ERROR_RE = re.compile(
     r"Error:|Traceback|Service Unavailable|Allocation refused|Backend rejected",
     re.IGNORECASE,
@@ -117,8 +119,21 @@ def parse_usage_output(raw: str) -> ColabUsageInfo:
     return ColabUsageInfo(balance=balance, rate_hourly=rate, raw=raw.strip())
 
 
+def _detect_tier(text: str) -> GpuTier:
+    hw_match = _HARDWARE_TIER_RE.search(text)
+    if hw_match:
+        hw_val = hw_match.group(1).upper()
+        for candidate in GpuTier:
+            if candidate.value.upper() == hw_val:
+                return candidate
+    for candidate in GpuTier:
+        if re.search(rf"\b{candidate.value}\b", text, re.IGNORECASE):
+            return candidate
+    return GpuTier.CPU
+
+
 def parse_sessions_output(raw: str) -> list[ColabSessionInfo]:
-    """Parse `colab sessions` table/text output into normalized session objects."""
+    """Parse `colab sessions` output (both `[name] id | Hardware: ...` and table rows)."""
     if not raw.strip() or _MISSING_SESSION_RE.search(raw):
         return []
     sessions: list[ColabSessionInfo] = []
@@ -126,18 +141,25 @@ def parse_sessions_output(raw: str) -> list[ColabSessionInfo]:
         stripped = line.strip()
         if not stripped or stripped.startswith(("─", "╭", "╰", "│ Session", "NAME", "ID")):
             continue
-        cleaned = stripped.strip("│").strip()
-        parts = [p.strip() for p in re.split(r"[│\t]+|\s{2,}", cleaned) if p.strip()]
+
+        bracket_match = _BRACKET_SESSION_RE.match(stripped)
+        if bracket_match:
+            name = bracket_match.group(1).strip()
+            if name:
+                tier = _detect_tier(stripped)
+                sessions.append(
+                    ColabSessionInfo(name=name, gpu_tier=tier, status="active", raw=stripped)
+                )
+            continue
+
+        cleaned = stripped.strip("│|").strip()
+        parts = [p.strip() for p in re.split(r"[│|\t]+|\s{2,}", cleaned) if p.strip()]
         if not parts:
             continue
         name = parts[0]
         if name.lower() in {"session", "name", "sessions"}:
             continue
-        tier = GpuTier.CPU
-        for candidate in GpuTier:
-            if re.search(rf"\b{candidate.value}\b", cleaned, re.IGNORECASE):
-                tier = candidate
-                break
+        tier = _detect_tier(cleaned)
         sessions.append(ColabSessionInfo(name=name, gpu_tier=tier, status="active", raw=cleaned))
     return sessions
 

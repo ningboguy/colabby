@@ -246,6 +246,8 @@ class MediaService:
                     active_media.id,
                     reason=f"Switching ComfyUI model to {job.model_slug}",
                 )
+                if not self.orchestrator.provider.is_mock:
+                    await asyncio.sleep(3.0)
                 active_media = None
             else:
                 if active_media.lifecycle_mode != desired_mode:

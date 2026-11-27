@@ -742,19 +742,27 @@ echo "[drive] Saved {model.slug} to Google Drive."
             has_live_task = task is not None and not task.done()
 
             if sess.status == SessionStatus.RUNNING:
-                if sess.colab_session_name not in live_names:
-                    if sess.kind in (SessionKind.LLM, SessionKind.MEDIA):
-                        with suppress(Exception):
-                            await self.tunnel.stop()
-                    self.db.update_session(
-                        sess.id,
-                        status=SessionStatus.STOPPED,
-                        status_detail="Remote Colab runtime disconnected or preempted",
-                        tunnel_healthy=False,
-                        stopped_at=utc_now_iso(),
-                    )
-                    cleaned_ids.append(sess.id)
-                elif (
+                tunnel_proves_alive = (
+                    sess.kind in (SessionKind.LLM, SessionKind.MEDIA)
+                    and self.tunnel.active_session_name == sess.colab_session_name
+                    and self.tunnel.healthy
+                )
+                if sess.colab_session_name not in live_names and not tunnel_proves_alive:
+                    still_there = await self.provider.get_status(sess.colab_session_name)
+                    if still_there is None:
+                        if sess.kind in (SessionKind.LLM, SessionKind.MEDIA):
+                            with suppress(Exception):
+                                await self.tunnel.stop()
+                        self.db.update_session(
+                            sess.id,
+                            status=SessionStatus.STOPPED,
+                            status_detail="Remote Colab runtime disconnected or preempted",
+                            tunnel_healthy=False,
+                            stopped_at=utc_now_iso(),
+                        )
+                        cleaned_ids.append(sess.id)
+                        continue
+                if (
                     sess.kind in (SessionKind.LLM, SessionKind.MEDIA)
                     and not self.tunnel.healthy
                     and self.tunnel.active_session_name != sess.colab_session_name
@@ -765,7 +773,7 @@ echo "[drive] Saved {model.slug} to Google Drive."
                         sess.model_slug,
                         remote_port=sess.remote_port,
                         health_path=runner.health_path,
-                        wait_timeout=15.0,
+                        wait_timeout=20.0,
                     )
                     self.db.update_session(sess.id, tunnel_healthy=reconnected)
                 continue

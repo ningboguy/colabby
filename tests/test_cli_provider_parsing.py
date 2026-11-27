@@ -68,4 +68,10 @@ def test_parse_usage_and_sessions_output() -> None:
     assert parsed[0].name == "colabby-1234"
     assert parsed[0].gpu_tier == GpuTier.G4
 
+    bracket_raw = "[colabby-e99eda] gpu-l4-s-ass1a1-yi3equaoutny | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+    bracket_parsed = parse_sessions_output(bracket_raw)
+    assert len(bracket_parsed) == 1
+    assert bracket_parsed[0].name == "colabby-e99eda"
+    assert bracket_parsed[0].gpu_tier == GpuTier.L4
+
     assert parse_sessions_output("No active sessions found.") == []
