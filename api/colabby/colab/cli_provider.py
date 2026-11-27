@@ -197,7 +197,10 @@ class ColabCliProvider:
         def _exec() -> subprocess.CompletedProcess[str]:
             return subprocess.run(args, capture_output=True, text=True, env=env, check=False)
 
-        proc = await asyncio.to_thread(_exec)
+        try:
+            proc = await asyncio.to_thread(_exec)
+        except OSError as exc:
+            raise ColabError(f"Failed executing '{args[0]}': {exc}") from exc
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
         return proc.returncode, combined
 

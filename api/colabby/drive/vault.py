@@ -76,7 +76,10 @@ class DriveVault:
                 check=False,
             )
 
-        proc = await asyncio.to_thread(_exec)
+        try:
+            proc = await asyncio.to_thread(_exec)
+        except OSError as exc:
+            raise DriveError(f"Failed executing '{self.rclone_bin}': {exc}") from exc
         return proc.returncode, proc.stdout, proc.stderr
 
     def _remote_base(self) -> str:

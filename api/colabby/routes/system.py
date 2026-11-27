@@ -36,7 +36,18 @@ async def system_status(request: Request, refresh: bool = False) -> dict[str, An
     active_llm = ctx.orchestrator.get_active_llm_session()
     active_media = ctx.orchestrator.get_active_media_session()
     active_gpu = active_llm or active_media
-    usage, live_sessions = await ctx.orchestrator.get_cached_usage_and_sessions(force=refresh)
+    cli_warning = ""
+    try:
+        usage, live_sessions = await ctx.orchestrator.get_cached_usage_and_sessions(force=refresh)
+        cu_balance = usage.balance
+        cu_rate_hourly = usage.rate_hourly
+        live_count = len(live_sessions)
+    except Exception as exc:
+        cu_balance = 0.0
+        cu_rate_hourly = active_gpu.cu_rate_hourly if active_gpu else 0.0
+        live_count = 1 if active_gpu else 0
+        cli_warning = str(exc)
+
     return {
         "mode": "mock" if ctx.provider.is_mock else "real",
         "gpu_real_enabled": ctx.settings.gpu_real_enabled,
@@ -49,9 +60,10 @@ async def system_status(request: Request, refresh: bool = False) -> dict[str, An
         "active_prep_sessions": [
             s.model_dump() for s in ctx.db.get_active_sessions(SessionKind.PREP)
         ],
-        "cu_balance": usage.balance,
-        "cu_rate_hourly": usage.rate_hourly,
-        "live_colab_sessions": len(live_sessions),
+        "cu_balance": cu_balance,
+        "cu_rate_hourly": cu_rate_hourly,
+        "live_colab_sessions": live_count,
+        "cli_warning": cli_warning,
         "auto_start_on_request": ctx.orchestrator.is_auto_start_enabled(),
         "auth_enforced": ctx.settings.auth_enforced,
         "defaults": {

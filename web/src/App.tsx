@@ -25,28 +25,43 @@ export function App() {
   const [killing, setKilling] = useState(false);
 
   const refreshLive = useCallback(async () => {
-    const [st, ss] = await Promise.all([api.getSystemStatus(), api.listSessions()]);
-    setStatus(st);
-    setSessions(ss.sessions);
-    if (!selectedLogSession && ss.sessions.length > 0) {
-      setSelectedLogSession(ss.sessions[0].id);
+    const [stRes, ssRes] = await Promise.allSettled([
+      api.getSystemStatus(),
+      api.listSessions(),
+    ]);
+    if (stRes.status === "fulfilled") {
+      setStatus(stRes.value);
+    }
+    if (ssRes.status === "fulfilled") {
+      setSessions(ssRes.value.sessions);
+      if (!selectedLogSession && ssRes.value.sessions.length > 0) {
+        setSelectedLogSession(ssRes.value.sessions[0].id);
+      }
     }
   }, [selectedLogSession]);
 
   const refreshAll = useCallback(async () => {
-    const [st, md, ss, dr] = await Promise.all([
+    const [stRes, mdRes, ssRes, drRes] = await Promise.allSettled([
       api.getSystemStatus(),
       api.listModels(),
       api.listSessions(),
       api.getDriveStatus(),
     ]);
-    setStatus(st);
-    setModels(md.models);
-    setSessions(ss.sessions);
-    setQuota(dr.quota);
-    setArtifacts(dr.artifacts);
-    if (!selectedLogSession && ss.sessions.length > 0) {
-      setSelectedLogSession(ss.sessions[0].id);
+    if (stRes.status === "fulfilled") {
+      setStatus(stRes.value);
+    }
+    if (mdRes.status === "fulfilled") {
+      setModels(mdRes.value.models);
+    }
+    if (ssRes.status === "fulfilled") {
+      setSessions(ssRes.value.sessions);
+      if (!selectedLogSession && ssRes.value.sessions.length > 0) {
+        setSelectedLogSession(ssRes.value.sessions[0].id);
+      }
+    }
+    if (drRes.status === "fulfilled") {
+      setQuota(drRes.value.quota);
+      setArtifacts(drRes.value.artifacts);
     }
   }, [selectedLogSession]);
 
