@@ -1,5 +1,7 @@
 # Colabby
 
+**English** | [简体中文](README.zh-CN.md)
+
 Self-hosted Google Colab GPU control plane for serving open-weight LLMs (`Project Maya`, `llama.cpp`, `vLLM`) and image/video diffusion workflows (`ComfyUI`), caching models & prebuilt CUDA binaries to Google Drive via `rclone`, and exposing a unified **OpenAI + Anthropic API gateway** with strict Compute Unit (CU) cost guardrails.
 
 Designed to run 24/7 on a lightweight **Linux VPS** (1–2 vCPU, 1–2 GB RAM, no GPU required) as an always-on control plane that spins up ephemeral Google Colab GPUs (`T4`, `L4`, `A100`, `G4` Blackwell 96 GB) on demand and tears them down automatically when idle.
