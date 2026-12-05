@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-import hmac
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable
 
@@ -12,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import get_session_user_from_request, has_valid_api_key
 from .colab.cli_provider import ColabCliProvider
 from .colab.mock_provider import MockColabProvider
 from .colab.provider import ColabProvider
@@ -24,7 +24,7 @@ from .gateway.proxy import create_gateway_router
 from .harness.dsh import DshBridge
 from .media.service import MediaService
 from .orchestrator import SessionOrchestrator
-from .routes import drive, harness, media, models, sessions, system
+from .routes import auth, drive, harness, media, models, sessions, system
 from .watchdog import Watchdog
 
 
@@ -97,6 +97,14 @@ def create_app(
     application = FastAPI(title="Colabby", version="0.1.0", lifespan=lifespan)
     application.state.ctx = ctx
 
+    _PUBLIC_API_PATHS = {
+        "/api/health",
+        "/api/auth/status",
+        "/api/auth/register",
+        "/api/auth/login",
+        "/api/auth/logout",
+    }
+
     @application.middleware("http")
     async def api_key_guard(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -106,37 +114,32 @@ def create_app(
             cfg.auth_enforced
             and request.method != "OPTIONS"
             and (path.startswith("/v1/") or path == "/v1" or path.startswith("/api/"))
-            and path != "/api/health"
+            and path not in _PUBLIC_API_PATHS
         ):
-            expected = cfg.colabby_api_key.strip()
-            if expected:
-                auth_header = request.headers.get("authorization", "")
-                bearer = (
-                    auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            authed = has_valid_api_key(request, cfg) or (
+                get_session_user_from_request(request, db) is not None
+            )
+            if not authed:
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "message": "Authentication required. Sign in or provide a valid Colabby API key.",
+                            "type": "authentication_error",
+                        }
+                    },
                 )
-                api_key_hdr = request.headers.get("x-api-key", "").strip()
-                query_key = request.query_params.get("api_key", "").strip()
-                candidate = bearer or api_key_hdr or query_key
-                if not candidate or not hmac.compare_digest(candidate, expected):
-                    return JSONResponse(
-                        status_code=401,
-                        content={
-                            "error": {
-                                "message": "Invalid or missing Colabby API key.",
-                                "type": "authentication_error",
-                            }
-                        },
-                    )
         return await call_next(request)
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_origins=cfg.cors_origins_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    application.include_router(auth.router)
     application.include_router(system.router)
     application.include_router(models.router)
     application.include_router(drive.router)

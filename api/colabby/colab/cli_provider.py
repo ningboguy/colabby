@@ -23,7 +23,7 @@ _RICH_BORDER_RE = re.compile(r"^[╭│╰]")
 _HARD_STOP_RE = re.compile(
     r"Allocation refused|precondition failed|Backend rejected|TooManyAssignmentsError|"
     r"Too Many Requests|Unauthorized|Forbidden|not entitled|no quota|insufficient|"
-    r"invalid_grant|token.*expired|HTTP[^0-9]*(401|403|429)",
+    r"invalid_grant|token.*expired|HTTP[^0-9]*(401|403|412|429)",
     re.IGNORECASE,
 )
 _RETRYABLE_RE = re.compile(
@@ -41,16 +41,26 @@ _CLI_ERROR_RE = re.compile(
     r"Error:|Traceback|Service Unavailable|Allocation refused|Backend rejected",
     re.IGNORECASE,
 )
+_COLAB_NOTICE_RE = re.compile(r"^\[colab\]\s+", re.IGNORECASE)
 _GPU_MARKER_RE = re.compile(r"COLABBY_GPU=(.+)")
-_BALANCE_RE = re.compile(r"(?:balance|remaining|available)\D+([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
-_RATE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?/h(?:r|our)?", re.IGNORECASE)
+_EXPLICIT_BALANCE_RE = re.compile(
+    r"\bbalance\b[^\n0-9]*([0-9]+(?:\.[0-9]+)?)(?!\.[0-9])", re.IGNORECASE
+)
+_CU_AMOUNT_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:compute\s+units?|CU)\b", re.IGNORECASE)
+_BALANCE_RE = re.compile(
+    r"\b(?:remaining|available)\b[^\n0-9]*([0-9]+(?:\.[0-9]+)?)(?!\.[0-9])", re.IGNORECASE
+)
+_RATE_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)\s*(?:CU|compute\s+units?)?\s*/h(?:r|our)?", re.IGNORECASE
+)
 
 # Burn rate reference estimates used when CLI usage summary omits hourly rate.
+# Calibrated from real Colab Pro/Ultra billing measurements; overridden by live `colab usage`.
 TIER_EST_RATE: dict[GpuTier, float] = {
     GpuTier.CPU: 0.07,
-    GpuTier.T4: 1.96,
-    GpuTier.L4: 4.82,
-    GpuTier.A100: 11.77,
+    GpuTier.T4: 1.24,
+    GpuTier.L4: 2.33,
+    GpuTier.A100: 10.99,
     GpuTier.G4: 10.05,
 }
 
@@ -102,18 +112,24 @@ def build_new_session_args(
     return args
 
 
+def strip_cli_notices(raw: str) -> str:
+    """Remove `[colab] ...` status and update-check banner lines from CLI output."""
+    return "\n".join(line for line in raw.splitlines() if not _COLAB_NOTICE_RE.match(line.strip()))
+
+
 def parse_usage_output(raw: str) -> ColabUsageInfo:
     """Parse `colab usage` output into balance and hourly CU rate."""
+    cleaned = strip_cli_notices(raw)
     balance = 0.0
     rate = 0.0
-    bal_match = _BALANCE_RE.search(raw)
+    bal_match = (
+        _EXPLICIT_BALANCE_RE.search(cleaned)
+        or _CU_AMOUNT_RE.search(cleaned)
+        or _BALANCE_RE.search(cleaned)
+    )
     if bal_match:
         balance = float(bal_match.group(1))
-    else:
-        cu_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*CU\b", raw, re.IGNORECASE)
-        if cu_match:
-            balance = float(cu_match.group(1))
-    rate_match = _RATE_RE.search(raw)
+    rate_match = _RATE_RE.search(cleaned)
     if rate_match:
         rate = float(rate_match.group(1))
     return ColabUsageInfo(balance=balance, rate_hourly=rate, raw=raw.strip())
@@ -139,7 +155,11 @@ def parse_sessions_output(raw: str) -> list[ColabSessionInfo]:
     sessions: list[ColabSessionInfo] = []
     for line in raw.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith(("─", "╭", "╰", "│ Session", "NAME", "ID")):
+        if (
+            not stripped
+            or _COLAB_NOTICE_RE.match(stripped)
+            or stripped.startswith(("─", "╭", "╰", "│ Session", "NAME", "ID"))
+        ):
             continue
 
         bracket_match = _BRACKET_SESSION_RE.match(stripped)
@@ -230,7 +250,13 @@ class ColabCliProvider:
         """Allocate a Colab session via `colab new`."""
         self.ensure_ssh_key()
         args = build_new_session_args(self.colab_bin, session_name, gpu_tier)
-        rc, output = await self._run_cli(args, extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"})
+        rc, output = await self._run_cli(
+            args,
+            extra_env={
+                "COLAB_CLI_ASSIGN_RETRIES": "0",
+                "COLAB_CLI_RETRY_BACKOFF": "1",
+            },
+        )
         err = classify_allocation_error(rc, output)
         if err is not None:
             raise err
@@ -241,9 +267,10 @@ class ColabCliProvider:
         rc, output = await self._run_cli([self.colab_bin, "status", "-s", session_name])
         if rc != 0 or _MISSING_SESSION_RE.search(output):
             return None
+        cleaned_output = strip_cli_notices(output)
         tier = GpuTier.CPU
         for candidate in GpuTier:
-            if re.search(rf"\b{candidate.value}\b", output, re.IGNORECASE):
+            if re.search(rf"\b{candidate.value}\b", cleaned_output, re.IGNORECASE):
                 tier = candidate
                 break
         return ColabSessionInfo(name=session_name, gpu_tier=tier, status="active", raw=output)

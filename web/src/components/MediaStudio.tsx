@@ -15,6 +15,7 @@ import {
 import {
   api,
   ApiError,
+  buildAuthHeaders,
   GpuTier,
   HfInspectResult,
   MediaJobRecord,
@@ -222,7 +223,8 @@ export function MediaStudio({
     setError("");
     try {
       const resp = await fetch(
-        `/api/media/files/${encodeURIComponent(job.id)}/${encodeURIComponent(filename)}`
+        `/api/media/files/${encodeURIComponent(job.id)}/${encodeURIComponent(filename)}`,
+        { credentials: "same-origin", headers: buildAuthHeaders() }
       );
       const blob = await resp.blob();
       const file = new File([blob], filename, { type: blob.type || "image/png" });

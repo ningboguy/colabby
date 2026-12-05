@@ -1,5 +1,5 @@
-import { Power, Cpu, Radio, ShieldAlert } from "lucide-react";
-import { SystemStatus } from "../api";
+import { Power, Cpu, Radio, ShieldAlert, LogOut } from "lucide-react";
+import { AuthUser, SystemStatus } from "../api";
 
 interface TopBarProps {
   status: SystemStatus | null;
@@ -7,6 +7,8 @@ interface TopBarProps {
   onTabChange: (tab: string) => void;
   onKillAll: () => void;
   killing: boolean;
+  user?: AuthUser | null;
+  onLogout?: () => void;
 }
 
 const TABS = [
@@ -16,7 +18,15 @@ const TABS = [
   { id: "logs", label: "Logs & Doctor" },
 ];
 
-export function TopBar({ status, activeTab, onTabChange, onKillAll, killing }: TopBarProps) {
+export function TopBar({
+  status,
+  activeTab,
+  onTabChange,
+  onKillAll,
+  killing,
+  user,
+  onLogout,
+}: TopBarProps) {
   const active = status?.active_gpu_session ?? status?.active_llm_session;
   const rate = status?.cu_rate_hourly ?? 0;
 
@@ -85,6 +95,17 @@ export function TopBar({ status, activeTab, onTabChange, onKillAll, killing }: T
             {killing ? <ShieldAlert className="h-3.5 w-3.5 animate-pulse" /> : <Power className="h-3.5 w-3.5" />}
             Kill All GPUs
           </button>
+
+          {user && onLogout && (
+            <button
+              onClick={onLogout}
+              title={`Sign out (${user.username})`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs font-medium text-zinc-300 hover:border-zinc-700 hover:text-white"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">{user.username}</span>
+            </button>
+          )}
         </div>
       </div>
     </header>

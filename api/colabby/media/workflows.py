@@ -360,6 +360,8 @@ def compile_comfyui_prompt(
         return graph
 
     if preset.id in ("ltx-video-t2v", "ltx-video-i2v"):
+        eff_frames = min(req.frames, 17) if req.preview_mode else req.frames
+        eff_steps = min(req.steps, 12) if req.preview_mode else req.steps
         graph = {
             "1": {
                 "class_type": "CheckpointLoaderSimple",
@@ -402,7 +404,7 @@ def compile_comfyui_prompt(
                     "image": ["6", 0],
                     "width": req.width,
                     "height": req.height,
-                    "length": req.frames,
+                    "length": eff_frames,
                     "batch_size": 1,
                     "strength": 1.0,
                 },
@@ -414,7 +416,7 @@ def compile_comfyui_prompt(
                 "inputs": {
                     "width": req.width,
                     "height": req.height,
-                    "length": req.frames,
+                    "length": eff_frames,
                     "batch_size": 1,
                 },
             }
@@ -429,7 +431,7 @@ def compile_comfyui_prompt(
                 "negative": neg_ref,
                 "latent_image": lat_ref,
                 "seed": seed,
-                "steps": req.steps,
+                "steps": eff_steps,
                 "cfg": req.cfg,
                 "sampler_name": "euler",
                 "scheduler": "simple",
@@ -450,6 +452,8 @@ def compile_comfyui_prompt(
         return graph
 
     if preset.id == "wan21-t2v-1.3b":
+        eff_frames = min(req.frames, 17) if req.preview_mode else req.frames
+        eff_steps = min(req.steps, 12) if req.preview_mode else req.steps
         graph = {
             "1": {
                 "class_type": "UNETLoader",
@@ -476,7 +480,7 @@ def compile_comfyui_prompt(
                 "inputs": {
                     "width": req.width,
                     "height": req.height,
-                    "length": req.frames,
+                    "length": eff_frames,
                     "batch_size": 1,
                 },
             },
@@ -490,7 +494,7 @@ def compile_comfyui_prompt(
                 "negative": ["5", 0],
                 "latent_image": ["6", 0],
                 "seed": seed,
-                "steps": req.steps,
+                "steps": eff_steps,
                 "cfg": req.cfg,
                 "sampler_name": "uni_pc",
                 "scheduler": "simple",
@@ -513,6 +517,8 @@ def compile_comfyui_prompt(
     if preset.id == "wan21-i2v-14b-fp8":
         if not uploaded_image_name:
             raise ValueError("Wan 2.1 Image-to-Video workflow requires an uploaded start image.")
+        eff_frames = min(req.frames, 17) if req.preview_mode else req.frames
+        eff_steps = min(req.steps, 12) if req.preview_mode else req.steps
         graph = {
             "1": {
                 "class_type": "UNETLoader",
@@ -553,7 +559,7 @@ def compile_comfyui_prompt(
                     "start_image": ["5", 0],
                     "width": req.width,
                     "height": req.height,
-                    "length": req.frames,
+                    "length": eff_frames,
                     "batch_size": 1,
                 },
             },
@@ -567,7 +573,7 @@ def compile_comfyui_prompt(
                 "negative": ["9", 1],
                 "latent_image": ["9", 2],
                 "seed": seed,
-                "steps": req.steps,
+                "steps": eff_steps,
                 "cfg": req.cfg,
                 "sampler_name": "uni_pc",
                 "scheduler": "simple",

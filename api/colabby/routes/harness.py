@@ -67,7 +67,7 @@ async def get_snippets(request: Request) -> dict[str, Any]:
         "args": ["-m", "colabby.harness.mcp_server"],
         "env": {
             "PYTHONPATH": str(project_root / "api"),
-            "COLABBY_URL": f"http://{ctx.settings.colabby_host}:{ctx.settings.colabby_port}",
+            "COLABBY_URL": ctx.settings.public_base_url,
             "COLABBY_API_KEY": ctx.settings.colabby_api_key,
         },
     }

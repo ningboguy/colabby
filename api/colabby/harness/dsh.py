@@ -10,14 +10,15 @@ import subprocess
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 import yaml
 
 from ..config import Settings
 from ..schemas import EngineType, ModelRecord
 
 _NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
-_URL_RE = re.compile(r"https?://127\.0\.0\.1:\d+\S*")
-_DSH_MIN_NODE = (24, 22, 3)
+_URL_RE = re.compile(r"https?://(?:127\.0\.0\.1:\d+\S*|\S+\?token=\S+)")
+_DSH_MIN_NODE = (24, 22, 2)
 
 
 def _parse_semver(ver_str: str) -> tuple[int, int, int] | None:
@@ -102,7 +103,7 @@ class DshBridge:
                 {
                     "id": m.slug,
                     "name": m.name,
-                    "contextWindow": m.default_ctx,
+                    "contextWindow": max(m.default_ctx, m.max_ctx, 131072),
                 }
                 for m in llm_models
             ],
@@ -171,6 +172,17 @@ class DshBridge:
             return bin_dir, dsh_bin, npx_bin
         return bin_dir, dsh_bin, npx_bin
 
+    def _public_web_url(self) -> str:
+        """Return the browser-reachable dsh web URL, rewriting loopback to COLABBY_DSH_PUBLIC_URL."""
+        raw = self._web_auth_url or f"http://127.0.0.1:{self.settings.colabby_dsh_web_port}"
+        public_base = self.settings.colabby_dsh_public_url.strip().rstrip("/")
+        if not public_base:
+            return raw
+        pub = urlsplit(public_base)
+        cur = urlsplit(raw)
+        path = cur.path or pub.path or "/"
+        return urlunsplit((pub.scheme, pub.netloc, path, cur.query, cur.fragment))
+
     def get_status(self, models: list[ModelRecord], profile: str | None = None) -> dict[str, Any]:
         """Return Node version, dsh availability, patch path, preview, and web UI state."""
         bin_dir, node_ver, meets_floor = _find_compatible_node_bin_dir()
@@ -181,7 +193,7 @@ class DshBridge:
             "node_installed": node_ok,
             "node_version": node_ver,
             "node_meets_dsh_floor": meets_floor,
-            "min_node_version": "24.22.3",
+            "min_node_version": "24.22.2",
             "dsh_installed": dsh_bin is not None,
             "npx_available": npx_bin is not None,
             "dsh_home": str(self.settings.resolved_dsh_home),
@@ -190,8 +202,7 @@ class DshBridge:
             "patch_exists": patch_path.exists(),
             "patch_preview": self.preview_patch(models, profile=profile),
             "web_running": self.is_web_running(),
-            "web_url": self._web_auth_url
-            or f"http://127.0.0.1:{self.settings.colabby_dsh_web_port}",
+            "web_url": self._public_web_url(),
         }
 
     def _drain_web_output(self, proc: subprocess.Popen[str]) -> None:
@@ -208,19 +219,24 @@ class DshBridge:
         if self.is_web_running():
             return {
                 "running": True,
-                "url": self._web_auth_url
-                or f"http://127.0.0.1:{self.settings.colabby_dsh_web_port}",
+                "url": self._public_web_url(),
             }
 
         bin_dir, node_ver, meets_floor = _find_compatible_node_bin_dir()
         if bin_dir is None or not meets_floor:
             raise RuntimeError(
-                f"DeepSeek Harness requires Node >= 24.22.3 (detected: {node_ver or 'none'}). "
+                f"DeepSeek Harness requires Node >= 24.22.2 (detected: {node_ver or 'none'}). "
                 "Upgrade Node (e.g. `fnm install 24.22.3 && fnm use 24.22.3`)."
             )
 
         _, dsh_bin, npx_bin = self._resolve_dsh_command()
         profile = (self.settings.colabby_dsh_profile or "web").strip()
+        extra_args: list[str] = []
+        public_url = self.settings.colabby_dsh_public_url.strip().rstrip("/")
+        if public_url:
+            parsed_pub = urlsplit(public_url)
+            if parsed_pub.netloc:
+                extra_args.extend(["--public-url", public_url, "--trusted-host", parsed_pub.netloc])
         if dsh_bin:
             cmd = [
                 dsh_bin,
@@ -229,6 +245,7 @@ class DshBridge:
                 "--no-open",
                 "--port",
                 str(self.settings.colabby_dsh_web_port),
+                *extra_args,
             ]
         elif npx_bin:
             cmd = [
@@ -240,6 +257,7 @@ class DshBridge:
                 "--no-open",
                 "--port",
                 str(self.settings.colabby_dsh_web_port),
+                *extra_args,
             ]
         else:
             raise RuntimeError("Neither `dsh` nor `npx` was found in PATH.")
@@ -261,7 +279,7 @@ class DshBridge:
             bufsize=1,
         )
         threading.Thread(target=self._drain_web_output, args=(self._web_proc,), daemon=True).start()
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and self._web_auth_url is None:
             if self._web_proc.poll() is not None:
                 break
@@ -270,7 +288,7 @@ class DshBridge:
         return {
             "running": self.is_web_running(),
             "pid": self._web_proc.pid,
-            "url": self._web_auth_url or f"http://127.0.0.1:{self.settings.colabby_dsh_web_port}",
+            "url": self._public_web_url(),
         }
 
     def stop_web(self) -> dict[str, Any]:
@@ -286,10 +304,10 @@ class DshBridge:
         return {"running": False}
 
     def client_snippets(self, active_model: str | None) -> dict[str, str]:
-        """Return ready-to-copy client snippets pointing to Colabby's local gateway."""
+        """Return ready-to-copy client snippets pointing to Colabby's gateway."""
         model = active_model or "glm-5.3-flash-2.51bpw"
-        base_v1 = self.settings.local_gateway_base_url
-        base_anthropic = self.settings.local_anthropic_base_url
+        base_v1 = self.settings.public_gateway_base_url
+        base_anthropic = self.settings.public_anthropic_base_url
         api_key = self.settings.colabby_api_key
         return {
             "dsh": (

@@ -202,6 +202,19 @@ export interface HfInspectResult {
   engine_config: Record<string, unknown>;
 }
 
+export interface AuthUser {
+  id: string;
+  username: string;
+}
+
+export interface AuthStatus {
+  auth_enforced: boolean;
+  has_users: boolean;
+  registration_open: boolean;
+  authenticated: boolean;
+  user: AuthUser | null;
+}
+
 export interface RuntimeMetrics {
   cpu_pct?: number;
   cpu_cores?: number;
@@ -247,17 +260,42 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...((init?.headers as Record<string, string> | undefined) || {}),
   });
   const res = await fetch(url, {
+    credentials: "same-origin",
     ...init,
     headers: mergedHeaders,
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body?.detail || body?.error?.message || `HTTP ${res.status}`);
+    const rawDetail = body?.detail;
+    const detailMsg = Array.isArray(rawDetail)
+      ? rawDetail
+          .map((item: { msg?: string }) => item?.msg || "")
+          .filter(Boolean)
+          .join("; ")
+      : typeof rawDetail === "string"
+      ? rawDetail
+      : "";
+    throw new ApiError(res.status, detailMsg || body?.error?.message || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  getAuthStatus: () => req<AuthStatus>("/api/auth/status"),
+  register: (username: string, password: string) =>
+    req<{ authenticated: boolean; user: AuthUser }>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  login: (username: string, password: string) =>
+    req<{ authenticated: boolean; user: AuthUser }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () =>
+    req<{ authenticated: boolean }>("/api/auth/logout", {
+      method: "POST",
+    }),
   getSystemStatus: () => req<SystemStatus>("/api/system/status"),
   updateSystemSettings: (payload: { auto_start_on_request?: boolean }) =>
     req<{ auto_start_on_request: boolean }>("/api/system/settings", {

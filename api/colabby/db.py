@@ -145,6 +145,24 @@ CREATE TABLE IF NOT EXISTS media_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_media_jobs_created
 ON media_jobs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
+ON auth_sessions (user_id);
 """
 
 
@@ -795,3 +813,81 @@ class Database:
         with self.connection() as conn:
             cur = conn.execute("DELETE FROM media_jobs WHERE id = ?", (job_id,))
             return cur.rowcount > 0
+
+    def count_users(self) -> int:
+        """Return total number of registered local users."""
+        with self.connection() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        """Fetch a user row by normalized lowercase username."""
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT id, username, password_hash, created_at FROM users WHERE lower(username) = lower(?)",
+                (username,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_first_user(
+        self, *, user_id: str, username: str, password_hash: str
+    ) -> dict[str, Any]:
+        """Atomically register the initial user only if no users exist yet."""
+        now = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            if row and int(row["cnt"]) > 0:
+                conn.rollback()
+                raise ValueError("Registration is closed because an account already exists.")
+            conn.execute(
+                "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, username, password_hash, now),
+            )
+            conn.commit()
+            return {"id": user_id, "username": username, "created_at": now}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def create_auth_session(self, *, token_hash: str, user_id: str, expires_at: str) -> None:
+        """Persist a hashed browser login session token."""
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (token_hash, user_id, expires_at, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (token_hash, user_id, expires_at, now),
+            )
+
+    def get_auth_session_user(self, token_hash: str, *, now_iso: str) -> dict[str, Any] | None:
+        """Look up the user owning an active, non-expired session token hash."""
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.username, u.created_at, s.expires_at
+                FROM auth_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ? AND s.expires_at > ?
+                """,
+                (token_hash, now_iso),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"id": str(row["id"]), "username": str(row["username"])}
+
+    def delete_auth_session(self, token_hash: str) -> None:
+        """Revoke a single browser login session."""
+        with self.connection() as conn:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+
+    def prune_expired_auth_sessions(self, *, now_iso: str) -> int:
+        """Remove expired browser login sessions."""
+        with self.connection() as conn:
+            cur = conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now_iso,))
+            return cur.rowcount

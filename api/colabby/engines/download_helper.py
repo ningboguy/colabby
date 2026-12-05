@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import shlex
+from urllib.parse import quote
 
 
 def build_hf_env_setup(hf_token: str = "") -> str:
@@ -121,3 +123,57 @@ print(
     flush=True,
 )
 PY"""
+
+
+def build_aria2_hf_download_block(
+    hf_repo: str,
+    local_dir: str,
+    filenames: list[str],
+) -> str:
+    """Download explicit HF files via 16-connection aria2c with fixed `-o` names and HF fallback."""
+    fallback = build_hf_download_block(hf_repo, local_dir, filenames)
+    if not filenames:
+        return fallback
+
+    local_dir_q = shlex.quote(local_dir)
+    lines: list[str] = [
+        "if ! command -v aria2c >/dev/null 2>&1; then",
+        "  apt-get -qq update >/dev/null 2>&1 && apt-get -qq install -y aria2 >/dev/null 2>&1 || true",
+        "fi",
+        "if command -v aria2c >/dev/null 2>&1; then",
+        f"  mkdir -p {local_dir_q}",
+        "  ARIA_AUTH=()",
+        '  if [ -n "${HF_TOKEN:-}" ]; then ARIA_AUTH=(--header="Authorization: Bearer ${HF_TOKEN}"); fi',
+        "  ARIA_OK=1",
+    ]
+    for fn in filenames:
+        clean_rel = fn.lstrip("/")
+        base_name = Path(clean_rel).name
+        if not base_name:
+            continue
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{quote(clean_rel, safe='/')}"
+        url_q = shlex.quote(url)
+        out_q = shlex.quote(base_name)
+        lines.append(f'  echo "[download] aria2c (16x): {base_name}"')
+        lines.append(
+            f"  if ! aria2c -x 16 -s 16 -k 1M --continue=true --file-allocation=none "
+            f"--console-log-level=warn --summary-interval=5 "
+            f'"${{ARIA_AUTH[@]}}" -d {local_dir_q} -o {out_q} {url_q}; then'
+        )
+        lines.append("    ARIA_OK=0")
+        lines.append("  fi")
+
+    lines.extend(
+        [
+            '  if [ "$ARIA_OK" != "1" ]; then',
+            '    echo "[download] aria2c incomplete; falling back to huggingface_hub..."',
+            fallback,
+            "  else",
+            f'    echo "[download] Complete: {len(filenames)} file(s) via aria2c"',
+            "  fi",
+            "else",
+            fallback,
+            "fi",
+        ]
+    )
+    return "\n".join(lines)

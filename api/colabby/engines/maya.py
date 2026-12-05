@@ -176,7 +176,14 @@ if [ ! -x /content/project-maya/build/maya ]; then
     -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \\
     -DCUDAToolkit_ROOT=/usr/local/cuda \\
     -DSTRATA_GGML_DIR=/content/project-maya/third_party/llama.cpp
-  cmake --build build --target maya -j 24
+  CPU_COUNT="$(nproc 2>/dev/null || echo 4)"
+  RAM_GIB="$(awk '/MemTotal:/ {{printf "%d", $2/1048576}}' /proc/meminfo 2>/dev/null || echo 32)"
+  RAM_JOBS=$(( RAM_GIB / 2 ))
+  [ "$RAM_JOBS" -lt 1 ] && RAM_JOBS=1
+  BUILD_JOBS="$CPU_COUNT"
+  [ "$BUILD_JOBS" -gt "$RAM_JOBS" ] && BUILD_JOBS="$RAM_JOBS"
+  [ "$BUILD_JOBS" -gt 24 ] && BUILD_JOBS=24
+  cmake --build build --target maya -j "$BUILD_JOBS"
   {drive_bin_save}
 fi
 

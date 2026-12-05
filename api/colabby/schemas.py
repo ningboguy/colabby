@@ -107,6 +107,7 @@ class StartSessionRequest(BaseModel):
 
     model_slug: str
     gpu_tier: GpuTier | None = None
+    fallback_gpu_tiers: list[GpuTier] = Field(default_factory=list)
     context_length: int | None = Field(default=None, ge=1024, le=1048576)
     storage_policy: StoragePolicy | None = None
     lifecycle_mode: LifecycleMode = LifecycleMode.IDLE_AUTO_STOP
@@ -255,8 +256,10 @@ class CreateMediaJobRequest(BaseModel):
     prompt: str = ""
     negative_prompt: str = ""
     gpu_tier: GpuTier | None = None
+    fallback_gpu_tiers: list[GpuTier] = Field(default_factory=list)
     storage_policy: StoragePolicy | None = None
     run_once: bool = True
+    preview_mode: bool = False
     idle_timeout_min: int = Field(default=15, ge=1, le=1440)
     stop_active_llm: bool = False
     width: int = Field(default=1024, ge=256, le=2048)

@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  ApiError,
+  AuthStatus,
+  AuthUser,
   DriveArtifactRecord,
   DriveQuotaInfo,
   ModelRecord,
   SessionRecord,
   SystemStatus,
 } from "./api";
+import { AuthGate } from "./components/AuthGate";
 import { TopBar } from "./components/TopBar";
 import { Dashboard } from "./pages/Dashboard";
 import { Models } from "./pages/Models";
@@ -14,6 +18,8 @@ import { Harness } from "./pages/Harness";
 import { Logs } from "./pages/Logs";
 
 export function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [tab, setTab] = useState("dashboard");
   const [harnessSubTab, setHarnessSubTab] = useState<"llm" | "studio">("llm");
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -24,11 +30,39 @@ export function App() {
   const [selectedLogSession, setSelectedLogSession] = useState("");
   const [killing, setKilling] = useState(false);
 
+  const checkAuth = useCallback(async () => {
+    try {
+      const res = await api.getAuthStatus();
+      setAuthStatus(res);
+    } catch {
+      // Fallback to unauthenticated gate if backend is temporarily unreachable
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  const isAuthed = Boolean(authStatus && (!authStatus.auth_enforced || authStatus.authenticated));
+
+  const handleMaybeUnauthorized = useCallback(
+    (res: PromiseSettledResult<unknown>) => {
+      if (res.status === "rejected" && res.reason instanceof ApiError && res.reason.status === 401) {
+        void checkAuth();
+      }
+    },
+    [checkAuth]
+  );
+
   const refreshLive = useCallback(async () => {
     const [stRes, ssRes] = await Promise.allSettled([
       api.getSystemStatus(),
       api.listSessions(),
     ]);
+    handleMaybeUnauthorized(stRes);
+    handleMaybeUnauthorized(ssRes);
     if (stRes.status === "fulfilled") {
       setStatus(stRes.value);
     }
@@ -38,7 +72,7 @@ export function App() {
         setSelectedLogSession(ssRes.value.sessions[0].id);
       }
     }
-  }, [selectedLogSession]);
+  }, [handleMaybeUnauthorized, selectedLogSession]);
 
   const refreshAll = useCallback(async () => {
     const [stRes, mdRes, ssRes, drRes] = await Promise.allSettled([
@@ -47,6 +81,10 @@ export function App() {
       api.listSessions(),
       api.getDriveStatus(),
     ]);
+    handleMaybeUnauthorized(stRes);
+    handleMaybeUnauthorized(mdRes);
+    handleMaybeUnauthorized(ssRes);
+    handleMaybeUnauthorized(drRes);
     if (stRes.status === "fulfilled") {
       setStatus(stRes.value);
     }
@@ -63,9 +101,10 @@ export function App() {
       setQuota(drRes.value.quota);
       setArtifacts(drRes.value.artifacts);
     }
-  }, [selectedLogSession]);
+  }, [handleMaybeUnauthorized, selectedLogSession]);
 
   useEffect(() => {
+    if (!isAuthed) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -86,7 +125,27 @@ export function App() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [refreshAll, refreshLive]);
+  }, [isAuthed, refreshAll, refreshLive]);
+
+  const handleAuthenticated = (user: AuthUser) => {
+    setAuthStatus((prev) => ({
+      auth_enforced: prev?.auth_enforced ?? true,
+      has_users: true,
+      registration_open: false,
+      authenticated: true,
+      user,
+    }));
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } finally {
+      setStatus(null);
+      setSessions([]);
+      await checkAuth();
+    }
+  };
 
   const handleKillAll = async () => {
     setKilling(true);
@@ -98,6 +157,23 @@ export function App() {
     }
   };
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 text-xs text-zinc-400">
+        Loading Colabby...
+      </div>
+    );
+  }
+
+  if (authStatus?.auth_enforced && !authStatus.authenticated) {
+    return (
+      <AuthGate
+        registrationOpen={authStatus.registration_open}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
       <TopBar
@@ -106,6 +182,8 @@ export function App() {
         onTabChange={setTab}
         onKillAll={handleKillAll}
         killing={killing}
+        user={authStatus?.user ?? null}
+        onLogout={authStatus?.user ? () => void handleLogout() : undefined}
       />
       <main className="mx-auto max-w-6xl px-4 py-6">
         {tab === "dashboard" && (

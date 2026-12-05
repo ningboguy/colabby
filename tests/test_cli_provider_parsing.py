@@ -75,3 +75,46 @@ def test_parse_usage_and_sessions_output() -> None:
     assert bracket_parsed[0].gpu_tier == GpuTier.L4
 
     assert parse_sessions_output("No active sessions found.") == []
+
+
+def test_parse_usage_ignores_colab_cli_update_banner() -> None:
+    raw = """
+[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+[colab] Run 'colab update' to update.
+[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json
+
+Current balance: 400.00 compute units
+Usage rate: 0.00/hr
+Active assignments: 0
+"""
+    usage = parse_usage_output(raw)
+    assert usage.balance == 400.0
+    assert usage.rate_hourly == 0.0
+
+    # Even without the [colab] prefix, an "available: 0.8.1" version notice must not shadow balance.
+    unprefixed = (
+        "Update available: 0.8.1\nCurrent balance: 398.25 compute units\nUsage rate: 10.05/hr"
+    )
+    usage2 = parse_usage_output(unprefixed)
+    assert usage2.balance == 398.25
+    assert usage2.rate_hourly == 10.05
+
+
+def test_parse_sessions_ignores_colab_cli_notice_banners() -> None:
+    raw = """
+[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+[colab] Run 'colab update' to update.
+[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json
+
+[colabby-e99eda] gpu-l4-s-ass1a1-yi3equaoutny | Hardware: L4 | Shape: Standard | Variant: GPU
+"""
+    parsed = parse_sessions_output(raw)
+    assert len(parsed) == 1
+    assert parsed[0].name == "colabby-e99eda"
+    assert parsed[0].gpu_tier == GpuTier.L4
+
+    empty_with_banner = """
+[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+[colab] No active sessions found on server.
+"""
+    assert parse_sessions_output(empty_with_banner) == []

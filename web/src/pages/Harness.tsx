@@ -45,6 +45,7 @@ export function Harness({
     tokPerSec: number | null;
   } | null>(null);
   const [testing, setTesting] = useState(false);
+  const [launchingDsh, setLaunchingDsh] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string>("");
 
   const load = async () => {
@@ -80,12 +81,15 @@ export function Harness({
 
   const handleLaunch = async () => {
     setNotice("");
+    setLaunchingDsh(true);
     try {
       const res = await api.launchDshWeb();
       setNotice(`DeepSeek Harness Web UI started at ${res.url}`);
       await load();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLaunchingDsh(false);
     }
   };
 
@@ -240,6 +244,15 @@ export function Harness({
                 </h2>
                 <p className="text-xs text-zinc-400">
                   Patch path: <span className="font-mono">{dsh?.patch_path}</span>
+                  {dsh?.web_url && (
+                    <>
+                      {" · "}
+                      Web UI:{" "}
+                      <span className="font-mono text-zinc-300">
+                        {dsh.web_url.split("?")[0]}
+                      </span>
+                    </>
+                  )}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -256,14 +269,14 @@ export function Harness({
                       href={dsh.web_url}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-zinc-700"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       Open dsh Web UI
                     </a>
                     <button
                       onClick={() => api.stopDshWeb().then(load)}
-                      className="rounded-lg bg-red-600/80 px-3 py-1.5 text-xs font-semibold text-white"
+                      className="rounded-lg bg-red-600/80 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500"
                     >
                       Stop dsh web
                     </button>
@@ -271,10 +284,15 @@ export function Harness({
                 ) : (
                   <button
                     onClick={handleLaunch}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+                    disabled={launchingDsh}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
                   >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Launch dsh web
+                    {launchingDsh ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    )}
+                    {launchingDsh ? "Starting dsh..." : "Launch dsh web"}
                   </button>
                 )}
               </div>

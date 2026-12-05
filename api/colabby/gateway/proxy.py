@@ -57,7 +57,8 @@ def create_gateway_router(
                     "message": detail
                     or (
                         "No active Colabby GPU session is running. "
-                        "Start a model from the Colabby UI (http://127.0.0.1:8788), enable Auto-Boot, or use MCP."
+                        f"Start a model from the Colabby UI ({orchestrator.settings.public_base_url}), "
+                        "enable Auto-Boot, or use MCP."
                     ),
                     "type": "colabby_gpu_offline",
                     "code": "gpu_offline",

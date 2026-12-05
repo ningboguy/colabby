@@ -26,6 +26,7 @@ from .db import Database, utc_now_iso
 from .drive.prep_worker import PrepWorker
 from .drive.vault import DriveVault
 from .engines.base import get_engine_runner
+from .safety_guard import SessionSafetyGuard
 from .schemas import (
     GpuTier,
     LifecycleMode,
@@ -88,6 +89,10 @@ class SessionOrchestrator:
         self.tunnel = tunnel
         self.vault = vault
         self.prep_worker = PrepWorker(vault, hf_token=settings.hf_token)
+        self.safety_guard = SessionSafetyGuard(
+            colab_bin=settings.colab_bin,
+            enabled=not provider.is_mock,
+        )
         self.capacity_backoff_sec = capacity_backoff_sec or list(_CAPACITY_BACKOFF_SEC)
         self.max_capacity_attempts = max_capacity_attempts
 
@@ -274,8 +279,14 @@ class SessionOrchestrator:
                 "info",
                 f"Queued {model.name} on {gpu_tier.value} (ctx={ctx}, policy={storage_policy.value})",
             )
+            fallback_tiers = [t for t in dict.fromkeys(req.fallback_gpu_tiers) if t != gpu_tier]
             task = asyncio.create_task(
-                self._run_llm_lifecycle(sid, model, save_to_drive=req.save_to_drive)
+                self._run_llm_lifecycle(
+                    sid,
+                    model,
+                    save_to_drive=req.save_to_drive,
+                    fallback_gpu_tiers=fallback_tiers,
+                )
             )
             self._tasks[sid] = task
             return record
@@ -328,55 +339,115 @@ class SessionOrchestrator:
         self._tasks[sid] = task
         return record
 
-    async def _allocate_with_retry(self, session: SessionRecord) -> str:
-        """Allocate Colab runtime with jittered backoff on transient capacity errors."""
-        attempt = 1
-        while True:
-            self.db.update_session(
-                session.id,
-                status=SessionStatus.ALLOCATING,
-                status_detail=f"Allocating {session.gpu_tier.value} runtime (attempt {attempt})",
+    async def _allocate_with_retry(
+        self,
+        session: SessionRecord,
+        *,
+        fallback_gpu_tiers: list[GpuTier] | None = None,
+        attempts_per_tier: int = 2,
+    ) -> str:
+        """Allocate Colab runtime with jittered backoff and optional fallback GPU tiers."""
+        tier_queue: list[GpuTier] = [session.gpu_tier]
+        for tier in fallback_gpu_tiers or []:
+            if tier not in tier_queue:
+                tier_queue.append(tier)
+
+        has_fallbacks = len(tier_queue) > 1
+        for tier_idx, active_tier in enumerate(tier_queue):
+            is_last_tier = tier_idx == len(tier_queue) - 1
+            max_attempts = (
+                self.max_capacity_attempts
+                if (is_last_tier or not has_fallbacks)
+                else max(1, attempts_per_tier)
             )
-            await self.emit_log(
-                session.id,
-                "allocate",
-                "info",
-                f"Allocating {session.gpu_tier.value} session '{session.colab_session_name}' (attempt #{attempt})...",
-            )
-            try:
-                info = await self.provider.create_session(
-                    session.colab_session_name, session.gpu_tier
-                )
-                return info.actual_gpu
-            except ColabAllocationError as exc:
-                if not exc.retryable or attempt >= self.max_capacity_attempts:
-                    raise
-                idx = min(attempt - 1, len(self.capacity_backoff_sec) - 1)
-                base_delay = self.capacity_backoff_sec[idx]
-                jitter = random.randint(-4, 4) if base_delay >= 30 else 0
-                delay = max(1, base_delay + jitter)
+            if tier_idx > 0:
                 self.db.update_session(
                     session.id,
-                    status=SessionStatus.WAITING_CAPACITY,
-                    status_detail=f"{session.gpu_tier.value} busy; retrying in {delay}s (#{attempt})",
+                    gpu_tier=active_tier,
+                    cu_rate_hourly=TIER_EST_RATE[active_tier],
+                    status=SessionStatus.ALLOCATING,
+                    status_detail=f"Switching to fallback GPU {active_tier.value}",
                 )
                 await self.emit_log(
                     session.id,
                     "allocate",
                     "warning",
-                    f"{exc} — waiting {delay}s before retry #{attempt + 1}",
+                    f"Falling back to {active_tier.value} (est {TIER_EST_RATE[active_tier]:.2f} CU/hr)...",
                 )
-                attempt += 1
-                await asyncio.sleep(delay)
+
+            attempt = 1
+            while True:
+                self.db.update_session(
+                    session.id,
+                    status=SessionStatus.ALLOCATING,
+                    status_detail=f"Allocating {active_tier.value} runtime (attempt {attempt})",
+                )
+                await self.emit_log(
+                    session.id,
+                    "allocate",
+                    "info",
+                    f"Allocating {active_tier.value} session '{session.colab_session_name}' (attempt #{attempt})...",
+                )
+                try:
+                    info = await self.provider.create_session(
+                        session.colab_session_name, active_tier
+                    )
+                    return info.actual_gpu
+                except ColabAllocationError as exc:
+                    if not exc.retryable or attempt >= max_attempts:
+                        if not is_last_tier:
+                            await self.emit_log(
+                                session.id,
+                                "allocate",
+                                "warning",
+                                f"{active_tier.value} unavailable ({exc.reason}); trying next fallback GPU.",
+                            )
+                            break
+                        raise
+                    idx = min(attempt - 1, len(self.capacity_backoff_sec) - 1)
+                    base_delay = self.capacity_backoff_sec[idx]
+                    jitter = random.randint(-4, 4) if base_delay >= 30 else 0
+                    delay = max(1, base_delay + jitter)
+                    self.db.update_session(
+                        session.id,
+                        status=SessionStatus.WAITING_CAPACITY,
+                        status_detail=f"{active_tier.value} busy; retrying in {delay}s (#{attempt})",
+                    )
+                    await self.emit_log(
+                        session.id,
+                        "allocate",
+                        "warning",
+                        f"{exc} — waiting {delay}s before retry #{attempt + 1}",
+                    )
+                    attempt += 1
+                    await asyncio.sleep(delay)
+
+        raise ColabAllocationError(
+            "Exhausted all requested GPU tiers.",
+            retryable=False,
+            reason="ALL_TIERS_EXHAUSTED",
+        )
 
     async def _run_llm_lifecycle(
-        self, session_id: str, model: ModelRecord, *, save_to_drive: bool
+        self,
+        session_id: str,
+        model: ModelRecord,
+        *,
+        save_to_drive: bool,
+        fallback_gpu_tiers: list[GpuTier] | None = None,
     ) -> None:
         session = self.db.get_session(session_id)
         if session is None:
             return
         try:
-            actual_gpu = await self._allocate_with_retry(session)
+            actual_gpu = await self._allocate_with_retry(
+                session, fallback_gpu_tiers=fallback_gpu_tiers
+            )
+            self.safety_guard.arm_session(
+                session_id,
+                session.colab_session_name,
+                session.max_duration_min,
+            )
             now = utc_now_iso()
             self.db.update_session(
                 session_id,
@@ -455,6 +526,8 @@ class SessionOrchestrator:
             self.vault.invalidate_cache()
 
             usage = await self.provider.get_usage()
+            if usage.rate_hourly > 0:
+                self.db.update_session(session_id, cu_rate_hourly=usage.rate_hourly)
             self.db.record_cu_snapshot(
                 session_id=session_id,
                 balance=usage.balance,
@@ -484,6 +557,7 @@ class SessionOrchestrator:
                 await self.tunnel.stop()
             with suppress(Exception):
                 await self.provider.stop_session(session.colab_session_name)
+            self.safety_guard.disarm_session(session_id)
             self.invalidate_usage_cache()
             self.vault.invalidate_cache()
 
@@ -559,6 +633,16 @@ class SessionOrchestrator:
             patch["cu_budget_cap"] = req.cu_budget_cap
         updated = self.db.update_session(session_id, **patch)
         assert updated is not None
+        if req.max_duration_min is not None and updated.status in (
+            SessionStatus.PREPARING,
+            SessionStatus.LOADING,
+            SessionStatus.RUNNING,
+        ):
+            self.safety_guard.arm_session(
+                session_id,
+                updated.colab_session_name,
+                updated.max_duration_min,
+            )
         await self.emit_log(
             session_id,
             "lifecycle",
@@ -630,6 +714,7 @@ echo "[drive] Saved {model.slug} to Google Drive."
             await self.tunnel.stop()
 
         await self.provider.stop_session(session.colab_session_name)
+        self.safety_guard.disarm_session(session_id)
         self.invalidate_usage_cache()
 
         cu_spent = session.cu_spent_est
@@ -676,6 +761,7 @@ echo "[drive] Saved {model.slug} to Google Drive."
             with suppress(Exception):
                 await self.provider.stop_session(live.name)
 
+        self.safety_guard.disarm_all()
         remaining = await self.provider.list_sessions()
         usage = await self.provider.get_usage()
         self.invalidate_usage_cache()

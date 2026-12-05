@@ -59,7 +59,7 @@ models:
     min_vram_gb: 24
     default_ctx: 16384
     max_ctx: 131072
-    storage_policy: drive_cached
+    storage_policy: ephemeral_hf
     description: General reasoning & tool-calling 32B GGUF sized comfortably for Colab L4 (24 GB).
     engine_config:
       gguf_pattern: "*Q4_K_M*.gguf"
@@ -73,7 +73,7 @@ models:
     min_vram_gb: 24
     default_ctx: 16384
     max_ctx: 131072
-    storage_policy: drive_cached
+    storage_policy: ephemeral_hf
     description: Reasoning-focused 32B distill GGUF for Colab L4 or A100.
     engine_config:
       gguf_pattern: "*Q4_K_M*.gguf"
@@ -87,7 +87,7 @@ models:
     min_vram_gb: 24
     default_ctx: 32768
     max_ctx: 262144
-    storage_policy: drive_cached
+    storage_policy: ephemeral_hf
     description: Fast sparse MoE coding model (3B active params) for agent harnesses on Colab L4.
     engine_config:
       gguf_pattern: "*Q4_K_M*.gguf"
@@ -101,7 +101,7 @@ models:
     min_vram_gb: 40
     default_ctx: 65536
     max_ctx: 131072
-    storage_policy: drive_cached
+    storage_policy: ephemeral_hf
     description: High-throughput FP8 serving via vLLM on Colab A100 or G4.
     engine_config:
       quantization: fp8

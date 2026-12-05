@@ -51,8 +51,8 @@ async def system_status(request: Request, refresh: bool = False) -> dict[str, An
     return {
         "mode": "mock" if ctx.provider.is_mock else "real",
         "gpu_real_enabled": ctx.settings.gpu_real_enabled,
-        "gateway_url": ctx.settings.local_gateway_base_url,
-        "anthropic_url": ctx.settings.local_anthropic_base_url,
+        "gateway_url": ctx.settings.public_gateway_base_url,
+        "anthropic_url": ctx.settings.public_anthropic_base_url,
         "tunnel_healthy": ctx.tunnel.healthy,
         "active_llm_session": active_llm.model_dump() if active_llm else None,
         "active_media_session": active_media.model_dump() if active_media else None,

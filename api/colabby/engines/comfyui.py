@@ -9,7 +9,11 @@ from typing import Any
 
 from ..schemas import EngineType, ModelRecord
 from .base import EngineRunner
-from .download_helper import build_hf_download_block, build_hf_env_setup
+from .download_helper import (
+    build_aria2_hf_download_block,
+    build_hf_download_block,
+    build_hf_env_setup,
+)
 from .metrics_helper import build_metrics_sidecar_block
 
 
@@ -76,7 +80,7 @@ fi
                     f'[ -z "$(find {model_dir_q} -type f -name {shlex.quote(Path(fn).name)} 2>/dev/null | head -n1)" ]'
                     for fn in filenames
                 )
-                dl = build_hf_download_block(repo, model_dir, filenames)
+                dl = build_aria2_hf_download_block(repo, model_dir, filenames)
                 download_blocks.append(
                     f"""if {checks}; then
   echo "[comfyui] Downloading weights from {repo}..."

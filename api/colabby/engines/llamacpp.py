@@ -101,20 +101,97 @@ if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
 fi
 
 if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
+  echo "[llamacpp] Checking official prebuilt llama.cpp CUDA release..."
+  PREBUILT_URLS="$(python3 - <<'PY' 2>/dev/null || true
+import json, urllib.request
+req = urllib.request.Request(
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
+    headers={{"User-Agent": "Colabby/0.1"}},
+)
+with urllib.request.urlopen(req, timeout=20) as resp:
+    releases = json.loads(resp.read().decode("utf-8"))
+for rel in releases:
+    assets = {{a.get("name", ""): a.get("browser_download_url", "") for a in rel.get("assets", [])}}
+    llama_url = ""
+    cudart_url = ""
+    for name, url in assets.items():
+        low = name.lower()
+        if low.startswith("llama-") and low.endswith("-bin-ubuntu-cuda-12.8-x64.tar.gz"):
+            llama_url = url
+        elif low.startswith("cudart-llama-") and low.endswith("-bin-ubuntu-cuda-12.8-x64.tar.gz"):
+            cudart_url = url
+    if llama_url and cudart_url:
+        print(f"{{rel.get('tag_name', 'latest')}}|{{llama_url}}|{{cudart_url}}")
+        break
+PY
+)"
+  if [ -n "$PREBUILT_URLS" ]; then
+    PRE_TAG="$(printf '%s' "$PREBUILT_URLS" | cut -d'|' -f1)"
+    PRE_LLAMA="$(printf '%s' "$PREBUILT_URLS" | cut -d'|' -f2)"
+    PRE_CUDART="$(printf '%s' "$PREBUILT_URLS" | cut -d'|' -f3)"
+    echo "[llamacpp] Downloading prebuilt llama.cpp ($PRE_TAG, ubuntu-cuda-12.8-x64)..."
+    rm -rf /tmp/llama-prebuilt && mkdir -p /tmp/llama-prebuilt/extracted /content/llama.cpp/build/bin
+    if curl -fsSL "$PRE_LLAMA" -o /tmp/llama-prebuilt/llama.tar.gz && curl -fsSL "$PRE_CUDART" -o /tmp/llama-prebuilt/cudart.tar.gz; then
+      tar -xzf /tmp/llama-prebuilt/llama.tar.gz -C /tmp/llama-prebuilt/extracted
+      tar -xzf /tmp/llama-prebuilt/cudart.tar.gz -C /tmp/llama-prebuilt/extracted
+      rm -f /tmp/llama-prebuilt/llama.tar.gz /tmp/llama-prebuilt/cudart.tar.gz
+      PRE_SRV="$(find /tmp/llama-prebuilt/extracted -name 'llama-server' -type f | head -n1)"
+      if [ -n "$PRE_SRV" ]; then
+        PRE_DIR="$(dirname "$PRE_SRV")"
+        cp -L "$PRE_SRV" /content/llama.cpp/build/bin/
+        for so in "$PRE_DIR"/libllama.so* "$PRE_DIR"/libllama-common.so* "$PRE_DIR"/libllama-server-impl.so* "$PRE_DIR"/libggml*.so* "$PRE_DIR"/libmtmd*.so*; do
+          [ -f "$so" ] && [ ! -L "$so" ] && cp -L "$so" /content/llama.cpp/build/bin/
+        done
+        for cso in /tmp/llama-prebuilt/extracted/cudart-*/lib*.so*; do
+          [ -f "$cso" ] && cp -L "$cso" /content/llama.cpp/build/bin/
+        done
+        chmod +x /content/llama.cpp/build/bin/llama-server || true
+        ldconfig -n /content/llama.cpp/build/bin || true
+        for f in /content/llama.cpp/build/bin/lib*.so.1; do
+          [ -e "$f" ] && ln -sf "$(basename "$f")" "${{f%.1}}"
+        done
+        if LD_LIBRARY_PATH="/content/llama.cpp/build/bin:${{LD_LIBRARY_PATH:-}}" /content/llama.cpp/build/bin/llama-server --version >/dev/null 2>&1; then
+          echo "[llamacpp] Prebuilt $PRE_TAG verified! Caching to Drive ($BIN_CACHE_KEY)..."
+          mkdir -p /tmp/llama-prebuilt/upload
+          for f in /content/llama.cpp/build/bin/*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && cp "$f" /tmp/llama-prebuilt/upload/
+          done
+          colabby_drive_push /tmp/llama-prebuilt/upload "$BIN_CACHE_KEY" || true
+        else
+          echo "[llamacpp] Prebuilt binary failed self-check; falling back to source build."
+          rm -rf /content/llama.cpp/build/bin
+        fi
+      fi
+    else
+      echo "[llamacpp] Prebuilt download failed; falling back to source build."
+    fi
+    rm -rf /tmp/llama-prebuilt
+  fi
+fi
+
+if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
   if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
     apt-get -qq update
     apt-get -qq install -y cmake ninja-build build-essential libcurl4-openssl-dev
   fi
-  echo "[llamacpp] Building llama.cpp with CUDA (sm_$GPU_CC)..."
+  CPU_COUNT="$(nproc 2>/dev/null || echo 2)"
+  RAM_GIB="$(awk '/MemTotal:/ {{printf "%d", $2/1048576}}' /proc/meminfo 2>/dev/null || echo 12)"
+  RAM_JOBS=$(( RAM_GIB / 2 ))
+  [ "$RAM_JOBS" -lt 1 ] && RAM_JOBS=1
+  BUILD_JOBS="$CPU_COUNT"
+  [ "$BUILD_JOBS" -gt "$RAM_JOBS" ] && BUILD_JOBS="$RAM_JOBS"
+  [ "$BUILD_JOBS" -gt 16 ] && BUILD_JOBS=16
+  echo "[llamacpp] Building llama.cpp with CUDA (sm_$GPU_CC, -j $BUILD_JOBS on ${{CPU_COUNT}} vCPU / ${{RAM_GIB}} GiB RAM)..."
   rm -rf /content/llama.cpp
   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /content/llama.cpp
   cmake -G Ninja -S /content/llama.cpp -B /content/llama.cpp/build \\
     -DCMAKE_BUILD_TYPE=Release \\
     -DGGML_CUDA=ON \\
+    -DGGML_NATIVE=OFF \\
     -DCMAKE_CUDA_ARCHITECTURES="$GPU_CC" \\
     -DLLAMA_BUILD_SERVER=ON \\
     -DLLAMA_BUILD_TESTS=OFF
-  cmake --build /content/llama.cpp/build --target llama-server -j 16
+  cmake --build /content/llama.cpp/build --target llama-server -j "$BUILD_JOBS"
   colabby_drive_push /content/llama.cpp/build/bin "$BIN_CACHE_KEY" || true
 fi
 

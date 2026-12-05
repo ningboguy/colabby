@@ -96,9 +96,16 @@ def test_llamacpp_and_vllm_scripts_and_comfyui_held() -> None:
     assert "HF_HUB_DISABLE_PROGRESS_BARS=1" in llama_script
     assert "bins/llamacpp-sm$GPU_CC" in llama_script
     assert '-DCMAKE_CUDA_ARCHITECTURES="$GPU_CC"' in llama_script
+    assert "-DGGML_NATIVE=OFF" in llama_script
+    assert '-j "$BUILD_JOBS"' in llama_script
+    assert "-j 16" not in llama_script
+    assert "api.github.com/repos/ggml-org/llama.cpp/releases" in llama_script
     assert llama_script.index('colabby_drive_pull "$BIN_CACHE_KEY"') < llama_script.index(
-        "apt-get -qq update"
+        "api.github.com/repos/ggml-org/llama.cpp/releases"
     )
+    assert llama_script.index(
+        "api.github.com/repos/ggml-org/llama.cpp/releases"
+    ) < llama_script.index("apt-get -qq update")
 
     vllm_runner = get_engine_runner(EngineType.VLLM)
     vllm_model = ModelRecord(

@@ -74,7 +74,7 @@ def run_environment_doctor(settings: Settings, vault: DriveVault) -> list[Doctor
                 else ("installed" if rclone_ok else "missing")
             ),
             detail=f"Remote '{settings.rclone_remote}:' for 2 TB Google Drive Vault",
-            install_hint=f"brew install rclone && rclone config  # create Drive remote '{settings.rclone_remote}'",
+            install_hint=f"curl https://rclone.org/install.sh | sudo bash && rclone config  # create Drive remote '{settings.rclone_remote}'",
         )
     )
 
@@ -84,7 +84,7 @@ def run_environment_doctor(settings: Settings, vault: DriveVault) -> list[Doctor
             name="nodejs-for-dsh",
             ok=node_ok and meets_floor,
             version=node_ver or "missing",
-            detail="DeepSeek Harness requires Node >= 24.22.3",
+            detail="DeepSeek Harness requires Node >= 24.22.2",
             install_hint="fnm install 24.22.3 && fnm use 24.22.3",
         )
     )

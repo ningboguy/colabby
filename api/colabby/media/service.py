@@ -22,6 +22,7 @@ from ..hf_inspect import inspect_hf_repo, parse_hf_url
 from ..orchestrator import OrchestratorError, SessionOrchestrator
 from ..schemas import (
     CreateMediaJobRequest,
+    GpuTier,
     LifecycleMode,
     MediaJobRecord,
     MediaJobStatus,
@@ -140,6 +141,16 @@ class MediaService:
                 else preset.kind
             )
 
+            params = req.model_dump(exclude={"custom_workflow_json"})
+            if req.preview_mode and kind == MediaKind.VIDEO:
+                params["frames"] = min(req.frames, 17)
+                params["steps"] = min(req.steps, 12)
+            detail = (
+                f"[Preview {params['frames']}f/{params['steps']}s] Queued for GPU allocation"
+                if req.preview_mode and kind == MediaKind.VIDEO
+                else "Queued for GPU allocation"
+            )
+
             job = MediaJobRecord(
                 id=uuid.uuid4().hex[:12],
                 workflow_id=preset.id,
@@ -149,12 +160,12 @@ class MediaService:
                 run_once=req.run_once,
                 prompt=req.prompt,
                 negative_prompt=req.negative_prompt,
-                params=req.model_dump(exclude={"custom_workflow_json"}),
+                params=params,
                 input_files=[req.input_image] if req.input_image else [],
                 output_files=[],
                 status=MediaJobStatus.QUEUED,
                 progress_pct=0.0,
-                progress_detail="Queued for GPU allocation",
+                progress_detail=detail,
                 seed=seed,
                 created_at=utc_now_iso(),
             )
@@ -261,10 +272,13 @@ class MediaService:
                 session = active_media
 
         if active_media is None:
+            raw_fallbacks = job.params.get("fallback_gpu_tiers") or []
+            fallback_tiers = [GpuTier(str(t)) for t in raw_fallbacks if t]
             session = await self.orchestrator.start_llm_session(
                 StartSessionRequest(
                     model_slug=job.model_slug,
                     gpu_tier=job.gpu_tier,
+                    fallback_gpu_tiers=fallback_tiers,
                     storage_policy=storage_policy,
                     lifecycle_mode=desired_mode,
                     idle_timeout_min=idle_min,

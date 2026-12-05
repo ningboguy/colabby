@@ -52,9 +52,15 @@ async def upload_media_image(request: Request, file: UploadFile = File(...)) -> 
     safe_stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in Path(raw_name).stem)
     stored_name = f"{uuid.uuid4().hex[:8]}_{safe_stem[:40] or 'ref'}{ext}"
     dest = ctx.media.resolve_input_file(stored_name)
-    content = await file.read()
+    max_bytes = max(1, int(ctx.settings.colabby_max_upload_mb)) * 1024 * 1024
+    content = await file.read(max_bytes + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded image exceeds maximum size ({ctx.settings.colabby_max_upload_mb} MiB).",
+        )
     dest.write_bytes(content)
     return {"filename": stored_name, "url": f"/api/media/uploads/{stored_name}"}
 

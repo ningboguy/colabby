@@ -70,9 +70,18 @@ def test_dsh_cordis_patch_merge_preserves_existing_providers(tmp_path: Path) -> 
         {
             "id": "glm-5.3-flash-2.51bpw",
             "name": "GLM-5.3-Flash",
-            "contextWindow": 32768,
+            "contextWindow": 131072,
         }
     ]
+
+    # Public dsh URL preserves tokenized query string when rewriting loopback
+    pub_cfg = Settings(
+        colabby_dsh_home=str(dsh_home),
+        colabby_dsh_public_url="https://dsh.lukre.si",
+    )
+    pub_bridge = DshBridge(pub_cfg)
+    pub_bridge._web_auth_url = "http://127.0.0.1:3080/?token=abc123"
+    assert pub_bridge._public_web_url() == "https://dsh.lukre.si/?token=abc123"
 
 
 def test_mcp_server_initialize_and_tools() -> None:

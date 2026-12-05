@@ -22,9 +22,13 @@ class Settings(BaseSettings):
 
     colabby_host: str = "127.0.0.1"
     colabby_port: int = 8788
+    colabby_public_url: str = ""
     colabby_data_dir: str = "./data"
     colabby_api_key: str = "sk-colabby-local"
     colabby_require_auth: bool = False
+    colabby_session_ttl_days: int = 30
+    colabby_max_upload_mb: int = 25
+    colabby_cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     auto_start_on_request: bool = False
 
     hf_token: str = ""
@@ -41,6 +45,7 @@ class Settings(BaseSettings):
     colabby_dsh_home: str = "~/.dsh"
     colabby_dsh_profile: str = "web"
     colabby_dsh_web_port: int = 3080
+    colabby_dsh_public_url: str = ""
 
     default_idle_timeout_min: int = 30
     default_max_duration_min: int = 180
@@ -99,7 +104,34 @@ class Settings(BaseSettings):
         return f"http://{self.colabby_host}:{self.colabby_port}"
 
     @property
+    def public_base_url(self) -> str:
+        """Public base URL when deployed behind HTTPS/tunnel, else local bind URL."""
+        cleaned = self.colabby_public_url.strip().rstrip("/")
+        if cleaned:
+            return cleaned
+        return f"http://{self.colabby_host}:{self.colabby_port}"
+
+    @property
+    def public_gateway_base_url(self) -> str:
+        """Public OpenAI-compatible base URL for external clients."""
+        return f"{self.public_base_url}/v1"
+
+    @property
+    def public_anthropic_base_url(self) -> str:
+        """Public Anthropic-compatible base URL for external clients."""
+        return self.public_base_url
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """Allowed CORS origins parsed from comma-separated config."""
+        return [o.strip() for o in self.colabby_cors_origins.split(",") if o.strip()]
+
+    @property
     def auth_enforced(self) -> bool:
-        """Return True when API bearer/header auth is required (explicitly or non-loopback bind)."""
+        """Return True when auth is required (explicitly, non-loopback bind, or public URL)."""
         loopback = {"127.0.0.1", "localhost", "::1"}
-        return bool(self.colabby_require_auth or self.colabby_host.strip().lower() not in loopback)
+        return bool(
+            self.colabby_require_auth
+            or bool(self.colabby_public_url.strip())
+            or self.colabby_host.strip().lower() not in loopback
+        )
