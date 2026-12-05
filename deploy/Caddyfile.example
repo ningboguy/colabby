@@ -1,0 +1,27 @@
+# Caddy reverse proxy for Colabby (automatic Let's Encrypt HTTPS)
+# Replace colabby.example.com with your domain and reload Caddy.
+
+colabby.example.com {
+    # Match COLABBY_MAX_UPLOAD_MB (default 25 MB) with headroom
+    request_body {
+        max_size 30MB
+    }
+
+    reverse_proxy 127.0.0.1:8788 {
+        # Disable response buffering so SSE logs and streaming LLM responses flush immediately
+        flush_interval -1
+
+        transport http {
+            # Allow long scale-from-zero GPU boot and image/video generation requests
+            read_timeout 10m
+            write_timeout 10m
+        }
+    }
+}
+
+# Optional: expose DeepSeek Harness Web UI (`COLABBY_DSH_PUBLIC_URL=https://dsh.example.com`)
+# dsh.example.com {
+#     reverse_proxy 127.0.0.1:3080 {
+#         flush_interval -1
+#     }
+# }

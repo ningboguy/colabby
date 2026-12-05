@@ -1,0 +1,29 @@
+[Unit]
+Description=Colabby - Google Colab GPU Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace 'colabby' and '/opt/colabby' with your VPS user and checkout path.
+User=colabby
+Group=colabby
+WorkingDirectory=/opt/colabby
+ExecStart=/opt/colabby/scripts/start_prod.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# Keep detached deadline `colab stop` kill-switch timers alive if uvicorn crashes or restarts.
+KillMode=process
+
+# Basic filesystem & privilege hardening (still allows ~/.local/bin/colab, ~/.ssh, ~/.config/rclone)
+NoNewPrivileges=true
+PrivateTmp=false
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=colabby
+
+[Install]
+WantedBy=multi-user.target
