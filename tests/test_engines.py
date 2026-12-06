@@ -299,3 +299,154 @@ def test_metrics_sidecar_script_parses_cleanly() -> None:
     assert match is not None
     ast.parse(match.group(1))
     assert "http://127.0.0.1:8199/metrics" in block
+
+
+def test_engine_drive_save_is_non_fatal_and_bash_valid(tmp_path: Path) -> None:
+    """Verify GPU engine launch scripts warn instead of aborting on Drive upload failure."""
+    import subprocess
+
+    cfg = Settings(colabby_data_dir=str(tmp_path / "data"), gpu_real_enabled=False)
+    db = Database(cfg.db_path)
+    vault = DriveVault(
+        db=db,
+        rclone_bin="rclone",
+        remote="gdrive",
+        root_folder="Colabby",
+        gpu_real_enabled=False,
+    )
+    helpers = vault.build_remote_sync_helpers()
+    assert "rclone config reconnect gdrive:" in helpers
+    assert "invalid_grant" in helpers
+
+    models = [
+        _maya_model(),
+        ModelRecord(
+            slug="qwen4-35b-a3b-abliterated-gguf",
+            name="Qwen4 35B GGUF",
+            hf_repo="example/qwen4-gguf",
+            engine=EngineType.LLAMACPP,
+            recommended_gpu=GpuTier.L4,
+            engine_config={"gguf_pattern": "*Q4_K_M*.gguf"},
+        ),
+        ModelRecord(
+            slug="qwen3-32b-fp8-vllm",
+            name="Qwen3 FP8",
+            hf_repo="Qwen/Qwen3-32B-FP8",
+            engine=EngineType.VLLM,
+            recommended_gpu=GpuTier.G4,
+        ),
+        ModelRecord(
+            slug="flux1-schnell-fp8",
+            name="FLUX.1-schnell",
+            hf_repo="Comfy-Org/flux1-schnell",
+            engine=EngineType.COMFYUI,
+            recommended_gpu=GpuTier.T4,
+        ),
+    ]
+    for model in models:
+        runner = get_engine_runner(model.engine)
+        script = runner.build_launch_script(
+            model=model,
+            context_length=32768,
+            remote_port=8090,
+            use_drive_cache=True,
+            save_to_drive=True,
+            drive_helpers_sh=helpers,
+        )
+        assert "if ! colabby_drive_push " in script
+        assert "Google Drive Vault upload failed; continuing with local weights." in script
+        syntax = subprocess.run(
+            ["bash", "-n"],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, f"bash -n failed for {model.engine}: {syntax.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_drive_vault_formats_invalid_grant_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify DriveVault surfaces an actionable reconnect hint on expired OAuth tokens."""
+    from colabby.drive.vault import DriveError
+
+    cfg = Settings(
+        colabby_data_dir=str(tmp_path / "data"),
+        colab_bin=str(tmp_path / "colab"),
+        colab_ssh_key=str(tmp_path / "id_ed25519_colab"),
+        gpu_real_enabled=True,
+    )
+    db = Database(cfg.db_path)
+    vault = DriveVault(
+        db=db,
+        rclone_bin="rclone",
+        remote="gdrive",
+        root_folder="Colabby",
+        gpu_real_enabled=True,
+    )
+
+    async def fake_run_rclone(*args: str) -> tuple[int, str, str]:
+        del args
+        return (
+            1,
+            "",
+            'CRITICAL: couldn\'t fetch token: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive{_p9vl}:"',
+        )
+
+    monkeypatch.setattr(vault, "is_rclone_available", lambda: True)
+    monkeypatch.setattr(vault, "_run_rclone", fake_run_rclone)
+
+    with pytest.raises(DriveError) as exc_info:
+        await vault.get_quota(force=True)
+    assert "rclone config reconnect gdrive:" in str(exc_info.value)
+
+
+def test_doctor_detects_expired_rclone_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Environment Doctor flags expired rclone Drive OAuth tokens in real mode."""
+    import subprocess
+    from colabby.doctor import run_environment_doctor
+
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[gdrive]\ntype = drive\n", encoding="utf-8")
+
+    cfg = Settings(
+        colabby_data_dir=str(tmp_path / "data"),
+        colab_bin=str(tmp_path / "colab"),
+        colab_ssh_key=str(tmp_path / "id_ed25519_colab"),
+        gpu_real_enabled=True,
+    )
+    db = Database(cfg.db_path)
+    vault = DriveVault(
+        db=db,
+        rclone_bin="rclone",
+        remote="gdrive",
+        root_folder="Colabby",
+        gpu_real_enabled=True,
+    )
+    monkeypatch.setattr(vault, "is_rclone_available", lambda: True)
+    monkeypatch.setattr(vault, "find_rclone_conf", lambda: conf)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if "listremotes" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="gdrive:\n", stderr="")
+        if "about" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="couldn't fetch token: invalid_grant: maybe token expired?",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("colabby.doctor.subprocess.run", fake_run)
+
+    checks = run_environment_doctor(cfg, vault)
+    drive_check = next(c for c in checks if c.name == "rclone-drive")
+    assert drive_check.ok is False
+    assert drive_check.version == "token expired"
+    assert drive_check.install_hint == "rclone config reconnect gdrive:"

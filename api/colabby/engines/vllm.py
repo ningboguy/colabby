@@ -52,7 +52,9 @@ fi
             f"""
 if ! colabby_drive_exists "models/{model.slug}"; then
   echo "[vllm] Saving {model.slug} to Google Drive Vault..."
-  colabby_drive_push {model_dir_q} "models/{model.slug}"
+  if ! colabby_drive_push {model_dir_q} "models/{model.slug}"; then
+    echo "[vllm] Warning: Google Drive Vault upload failed; continuing with local weights." >&2
+  fi
 fi
 """.strip()
             if save_to_drive

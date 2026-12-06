@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -89,7 +90,7 @@ async def update_system_settings(request: Request, body: RuntimeSettingsPatch) -
 async def system_doctor(request: Request) -> dict[str, Any]:
     """Inspect local dependencies (Python 3.11, colab CLI, rclone, ssh, Node, dsh)."""
     ctx = _ctx(request)
-    checks = run_environment_doctor(ctx.settings, ctx.vault)
+    checks = await asyncio.to_thread(run_environment_doctor, ctx.settings, ctx.vault)
     return {"checks": [c.model_dump() for c in checks]}
 
 

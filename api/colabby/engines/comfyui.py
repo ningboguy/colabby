@@ -111,7 +111,9 @@ fi"""
             drive_push_section = f"""
 if [ "$DID_DOWNLOAD" = "1" ]; then
   echo "[comfyui] Saving {model.slug} weights to Google Drive Vault..."
-  colabby_drive_push {model_dir_q} "models/{model.slug}"
+  if ! colabby_drive_push {model_dir_q} "models/{model.slug}"; then
+    echo "[comfyui] Warning: Google Drive Vault upload failed; continuing with local weights." >&2
+  fi
 fi
 """
 

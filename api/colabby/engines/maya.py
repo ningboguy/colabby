@@ -125,7 +125,9 @@ fi
             f"""
 if [ -f {model_dir_q}/pack/dense.bin ] && ! colabby_drive_exists "models/{model.slug}"; then
   echo "[maya] Saving packed model {model.slug} to Google Drive Vault..."
-  colabby_drive_push {model_dir_q} "models/{model.slug}"
+  if ! colabby_drive_push {model_dir_q} "models/{model.slug}"; then
+    echo "[maya] Warning: Google Drive Vault upload failed; continuing with local weights." >&2
+  fi
 fi
 """.strip()
             if save_to_drive

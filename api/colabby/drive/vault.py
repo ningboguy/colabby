@@ -85,6 +85,16 @@ class DriveVault:
     def _remote_base(self) -> str:
         return f"{self.remote}:{self.root_folder}"
 
+    def _format_rclone_error(self, action: str, err: str) -> str:
+        msg = err.strip()
+        low = msg.lower()
+        if "invalid_grant" in low or "couldn't fetch token" in low or "token expired" in low:
+            return (
+                f"rclone {action} failed: Google Drive OAuth token expired or revoked "
+                f"(run 'rclone config reconnect {self.remote}:'). Detail: {msg}"
+            )
+        return f"rclone {action} failed: {msg}"
+
     async def get_quota(self, *, force: bool = False) -> DriveQuotaInfo:
         """Fetch Drive quota via `rclone about` (TTL-cached) or simulated 2 TB quota in mock mode."""
         if not self.gpu_real_enabled or not self.is_rclone_available():
@@ -111,7 +121,7 @@ class DriveVault:
 
             rc, out, err = await self._run_rclone("about", f"{self.remote}:", "--json")
             if rc != 0:
-                raise DriveError(f"rclone about failed: {err.strip()}")
+                raise DriveError(self._format_rclone_error("about", err))
             payload = json.loads(out or "{}")
             total = int(payload.get("total") or MOCK_TWO_TB_BYTES)
             used = int(payload.get("used") or 0)
@@ -165,7 +175,7 @@ class DriveVault:
             elif rc != 0:
                 err_low = err.lower()
                 if "directory not found" not in err_low and "not found" not in err_low:
-                    raise DriveError(f"rclone lsjson failed: {err.strip()}")
+                    raise DriveError(self._format_rclone_error("lsjson", err))
 
             seen_slugs: set[str] = set()
             for (subdir, slug), size_bytes in totals.items():
@@ -220,6 +230,10 @@ class DriveVault:
 
         remote_base = shlex.quote(self._remote_base())
         conf_b64_q = shlex.quote(conf_b64)
+        auth_warn_q = shlex.quote(
+            f"[drive] Warning: Google Drive token expired or invalid; "
+            f"run 'rclone config reconnect {self.remote}:' on host. Skipping Drive cache."
+        )
         return f"""
 colabby_rclone_setup() {{
   if ! command -v rclone >/dev/null 2>&1; then
@@ -235,7 +249,17 @@ colabby_rclone_setup() {{
 colabby_drive_exists() {{
   local subpath="$1"
   colabby_rclone_setup
-  [ -n "$(rclone lsf {remote_base}/"$subpath" --max-depth 1 2>/dev/null | head -n1)" ]
+  local out="" err_file=""
+  err_file="$(mktemp /tmp/colabby-rclone-err.XXXXXX)"
+  out="$((rclone lsf {remote_base}/"$subpath" --max-depth 1 2>"$err_file" || true) | head -n1)"
+  if [ -z "$out" ] && grep -qiE "invalid_grant|couldn't fetch token|token expired" "$err_file" 2>/dev/null; then
+    if [ -z "${{COLABBY_DRIVE_AUTH_WARNED:-}}" ]; then
+      COLABBY_DRIVE_AUTH_WARNED=1
+      printf '%s\\n' {auth_warn_q} >&2
+    fi
+  fi
+  rm -f "$err_file"
+  [ -n "$out" ]
 }}
 
 colabby_drive_pull() {{
