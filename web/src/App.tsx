@@ -27,6 +27,8 @@ export function App() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [quota, setQuota] = useState<DriveQuotaInfo | null>(null);
   const [artifacts, setArtifacts] = useState<DriveArtifactRecord[]>([]);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveLoading, setDriveLoading] = useState(false);
   const [selectedLogSession, setSelectedLogSession] = useState("");
   const [killing, setKilling] = useState(false);
 
@@ -74,13 +76,41 @@ export function App() {
     }
   }, [handleMaybeUnauthorized, selectedLogSession]);
 
+  const refreshDrive = useCallback(
+    async (force = false) => {
+      setDriveLoading(true);
+      try {
+        const dr = await api.getDriveStatus(force);
+        setQuota(dr.quota);
+        setArtifacts(dr.artifacts);
+        setDriveError(null);
+        const md = await api.listModels().catch(() => null);
+        if (md) {
+          setModels(md.models);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          void checkAuth();
+          return;
+        }
+        setQuota(null);
+        setDriveError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setDriveLoading(false);
+      }
+    },
+    [checkAuth]
+  );
+
   const refreshAll = useCallback(async () => {
+    setDriveLoading(true);
     const [stRes, mdRes, ssRes, drRes] = await Promise.allSettled([
       api.getSystemStatus(),
       api.listModels(),
       api.listSessions(),
       api.getDriveStatus(),
     ]);
+    setDriveLoading(false);
     handleMaybeUnauthorized(stRes);
     handleMaybeUnauthorized(mdRes);
     handleMaybeUnauthorized(ssRes);
@@ -100,6 +130,14 @@ export function App() {
     if (drRes.status === "fulfilled") {
       setQuota(drRes.value.quota);
       setArtifacts(drRes.value.artifacts);
+      setDriveError(null);
+    } else if (
+      !(drRes.reason instanceof ApiError && drRes.reason.status === 401)
+    ) {
+      setQuota(null);
+      setDriveError(
+        drRes.reason instanceof Error ? drRes.reason.message : String(drRes.reason)
+      );
     }
   }, [handleMaybeUnauthorized, selectedLogSession]);
 
@@ -143,7 +181,17 @@ export function App() {
     } finally {
       setStatus(null);
       setSessions([]);
+      setQuota(null);
+      setArtifacts([]);
+      setDriveError(null);
       await checkAuth();
+    }
+  };
+
+  const handleTabChange = (nextTab: string) => {
+    setTab(nextTab);
+    if (nextTab === "models" && isAuthed && (!quota || driveError) && !driveLoading) {
+      void refreshDrive(true);
     }
   };
 
@@ -179,7 +227,7 @@ export function App() {
       <TopBar
         status={status}
         activeTab={tab}
-        onTabChange={setTab}
+        onTabChange={handleTabChange}
         onKillAll={handleKillAll}
         killing={killing}
         user={authStatus?.user ?? null}
@@ -207,8 +255,11 @@ export function App() {
             models={models}
             quota={quota}
             artifacts={artifacts}
+            driveError={driveError}
+            driveLoading={driveLoading}
             activePrepSessions={status?.active_prep_sessions ?? []}
             onRefresh={() => void refreshAll()}
+            onRefreshDrive={() => void refreshDrive(true)}
             onSelectLogSession={(id) => {
               setSelectedLogSession(id);
               setTab("logs");

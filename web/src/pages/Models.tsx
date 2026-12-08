@@ -1,5 +1,16 @@
 import { useState } from "react";
-import { HardDrive, Plus, Trash2, DownloadCloud, Play, Wand2, Sparkles, Loader2 } from "lucide-react";
+import {
+  AlertTriangle,
+  HardDrive,
+  Plus,
+  RefreshCw,
+  Trash2,
+  DownloadCloud,
+  Play,
+  Wand2,
+  Sparkles,
+  Loader2,
+} from "lucide-react";
 import {
   api,
   DriveArtifactRecord,
@@ -17,8 +28,11 @@ interface ModelsProps {
   models: ModelRecord[];
   quota: DriveQuotaInfo | null;
   artifacts: DriveArtifactRecord[];
+  driveError?: string | null;
+  driveLoading?: boolean;
   activePrepSessions?: SessionRecord[];
   onRefresh: () => void;
+  onRefreshDrive?: () => void;
   onSelectLogSession: (id: string) => void;
   onOpenMediaStudio?: () => void;
 }
@@ -27,8 +41,11 @@ export function Models({
   models,
   quota,
   artifacts,
+  driveError = null,
+  driveLoading = false,
   activePrepSessions = [],
   onRefresh,
+  onRefreshDrive,
   onSelectLogSession,
   onOpenMediaStudio,
 }: ModelsProps) {
@@ -161,9 +178,11 @@ export function Models({
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-emerald-400" />
+            <HardDrive
+              className={`h-4 w-4 ${driveError ? "text-amber-400" : "text-emerald-400"}`}
+            />
             <h2 className="text-sm font-semibold text-zinc-100">
-              Google Drive Vault ({quota?.remote}:{quota?.root_path})
+              Google Drive Vault{quota ? ` (${quota.remote}:${quota.root_path})` : ""}
             </h2>
             {quota?.is_mock && (
               <span className="rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
@@ -171,16 +190,42 @@ export function Models({
               </span>
             )}
           </div>
-          <div className="text-xs text-zinc-300">
-            {quota ? `${formatBytes(quota.used_bytes)} / ${formatBytes(quota.total_bytes)} used` : "—"}
+          <div className="flex items-center gap-2 text-xs text-zinc-300">
+            <span>
+              {quota
+                ? `${formatBytes(quota.used_bytes)} / ${formatBytes(quota.total_bytes)} used`
+                : driveError
+                ? "Unavailable"
+                : driveLoading
+                ? "Checking..."
+                : "—"}
+            </span>
+            {onRefreshDrive && (
+              <button
+                type="button"
+                onClick={onRefreshDrive}
+                disabled={driveLoading}
+                title="Refresh Google Drive quota and cached models"
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${driveLoading ? "animate-spin" : ""}`} />
+                Refresh
+              </button>
+            )}
           </div>
         </div>
         <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
           <div
-            className="h-full bg-emerald-500 transition-all"
-            style={{ width: `${Math.min(100, Math.max(1, usedPct))}%` }}
+            className={`h-full transition-all ${driveError ? "bg-amber-500/60" : "bg-emerald-500"}`}
+            style={{ width: quota ? `${Math.min(100, Math.max(1, usedPct))}%` : "0%" }}
           />
         </div>
+        {driveError && (
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="break-words font-mono text-[11px] leading-relaxed">{driveError}</span>
+          </div>
+        )}
         {artifacts.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-2 text-xs">
             {artifacts.map((a) => (

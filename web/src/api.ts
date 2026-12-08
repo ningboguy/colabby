@@ -319,8 +319,10 @@ export const api = {
     req<{ model: ModelRecord }>("/api/models", { method: "POST", body: JSON.stringify(payload) }),
   deleteModel: (slug: string) =>
     req<{ deleted: boolean }>(`/api/models/${encodeURIComponent(slug)}`, { method: "DELETE" }),
-  getDriveStatus: () =>
-    req<{ quota: DriveQuotaInfo; artifacts: DriveArtifactRecord[] }>("/api/drive/status"),
+  getDriveStatus: (refresh = false) =>
+    req<{ quota: DriveQuotaInfo; artifacts: DriveArtifactRecord[] }>(
+      refresh ? "/api/drive/status?refresh=true" : "/api/drive/status"
+    ),
   startDrivePrep: (slug: string) =>
     req<{ session: SessionRecord }>(`/api/drive/prep/${encodeURIComponent(slug)}`, {
       method: "POST",
