@@ -6,6 +6,7 @@ import asyncio
 from contextlib import suppress
 import json
 from pathlib import Path
+import shlex
 import struct
 import time
 from typing import Any, AsyncIterator
@@ -255,7 +256,8 @@ class TunnelManager:
             with suppress(OSError):
                 sock_path.unlink(missing_ok=True)
             proxy_cmd = (
-                f"{self.colab_bin} ssh --proxy-mode -s {session_name} -i {self.ssh_key_path}"
+                f"{shlex.quote(self.colab_bin)} ssh --proxy-mode "
+                f"-s {shlex.quote(session_name)} -i {shlex.quote(str(self.ssh_key_path))}"
             )
             self._ssh_proc = await asyncio.create_subprocess_exec(
                 "ssh",
@@ -281,11 +283,11 @@ class TunnelManager:
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-o",
-                "ServerAliveInterval=20",
+                "ServerAliveInterval=15",
                 "-o",
-                "ServerAliveCountMax=3",
+                "ServerAliveCountMax=4",
                 "-o",
-                "ConnectTimeout=20",
+                "ConnectTimeout=25",
                 "root@colab",
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,

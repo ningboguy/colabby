@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import uuid
 
 from ..schemas import GpuTier
 from .provider import (
@@ -43,6 +46,147 @@ _CLI_ERROR_RE = re.compile(
 )
 _COLAB_NOTICE_RE = re.compile(r"^\[colab\]\s+", re.IGNORECASE)
 _GPU_MARKER_RE = re.compile(r"COLABBY_GPU=(.+)")
+_SSH_HARD_FAILURE_RE = re.compile(r"HTTP\s+(400|401|403|404)\b", re.IGNORECASE)
+_SSH_429_RE = re.compile(
+    r"HTTP\s+429\b|Already-active SSH|SSH session limit reached", re.IGNORECASE
+)
+_JOB_STARTED_MARKER = "__COLABBY_JOB_STARTED__"
+_JOB_ATTACHED_MARKER = "__COLABBY_JOB_ATTACHED__"
+_JOB_STATE_MISSING_EXIT = 199
+_DEFAULT_SSH_RETRY_BACKOFF_SEC: tuple[float, ...] = (3.0, 5.0, 8.0, 12.0)
+
+_REMOTE_LOG_FOLLOWER_PY = """
+import os
+import sys
+import time
+
+job_dir = sys.argv[1]
+skip_lines = int(sys.argv[2])
+log_path = os.path.join(job_dir, "out.log")
+rc_path = os.path.join(job_dir, "rc")
+pid_path = os.path.join(job_dir, "pid")
+
+
+def _pid_alive() -> bool:
+    try:
+        with open(pid_path, "r", encoding="utf-8") as pfh:
+            pid = int(pfh.read().strip())
+        os.kill(pid, 0)
+        stat_path = f"/proc/{pid}/stat"
+        if os.path.exists(stat_path):
+            with open(stat_path, "r", encoding="utf-8") as sfh:
+                stat_txt = sfh.read()
+            rparen = stat_txt.rfind(")")
+            if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == "Z":
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _emit_line(raw: bytes, sent_count: int) -> int:
+    sent_count += 1
+    if sent_count > skip_lines:
+        sys.stdout.buffer.write(raw + b"\\n")
+        sys.stdout.buffer.flush()
+    return sent_count
+
+
+def _main() -> int:
+    sent = 0
+    buf = b""
+    with open(log_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if chunk:
+                buf += chunk
+                while b"\\n" in buf:
+                    line, buf = buf.split(b"\\n", 1)
+                    sent = _emit_line(line, sent)
+                continue
+            if os.path.exists(rc_path):
+                tail = fh.read()
+                if tail:
+                    buf += tail
+                while b"\\n" in buf:
+                    line, buf = buf.split(b"\\n", 1)
+                    sent = _emit_line(line, sent)
+                if buf:
+                    sent = _emit_line(buf, sent)
+                with open(rc_path, "r", encoding="utf-8") as rfh:
+                    return int(rfh.read().strip())
+            if not _pid_alive():
+                time.sleep(0.2)
+                if os.path.exists(rc_path):
+                    continue
+                tail = fh.read()
+                if tail:
+                    buf += tail
+                while b"\\n" in buf:
+                    line, buf = buf.split(b"\\n", 1)
+                    sent = _emit_line(line, sent)
+                if buf:
+                    sent = _emit_line(buf, sent)
+                sys.stderr.write(
+                    "Remote job process exited unexpectedly without status code (possible OOM kill).\\n"
+                )
+                sys.stderr.flush()
+                return 137
+            time.sleep(0.25)
+
+
+try:
+    sys.exit(_main())
+except BrokenPipeError:
+    os._exit(141)
+""".strip()
+
+
+def build_remote_job_launch_wrapper(job_dir: str, script: str, *, skip_lines: int = 0) -> str:
+    """Wrap `script` to launch detached on Colab and stream its log from `skip_lines`."""
+    job_dir_q = shlex.quote(job_dir)
+    script_delim = f"__COLABBY_SCRIPT_{uuid.uuid4().hex[:12]}__"
+    follower_delim = f"__COLABBY_FOLLOWER_{uuid.uuid4().hex[:12]}__"
+    normalized = script if script.endswith("\n") else f"{script}\n"
+    return (
+        "set -eu\n"
+        f"JOB_DIR={job_dir_q}\n"
+        'mkdir -p "$JOB_DIR"\n'
+        'if [ ! -f "$JOB_DIR/pid" ] && [ ! -f "$JOB_DIR/rc" ]; then\n'
+        f"cat <<'{script_delim}' > \"$JOB_DIR/run.sh\"\n"
+        f"{normalized}"
+        f"{script_delim}\n"
+        ': > "$JOB_DIR/out.log"\n'
+        "(\n"
+        "  nohup bash -c 'bash \"$1/run.sh\" >>\"$1/out.log\" 2>&1 </dev/null; "
+        'rc=$?; printf "%s\\n" "$rc" > "$1/rc.tmp"; mv -f "$1/rc.tmp" "$1/rc"\' '
+        '_ "$JOB_DIR" </dev/null >/dev/null 2>&1 &\n'
+        '  printf \'%s\\n\' "$!" > "$JOB_DIR/pid"\n'
+        ")\n"
+        "fi\n"
+        f"printf '%s\\n' '{_JOB_STARTED_MARKER}'\n"
+        f'python3 -u - "$JOB_DIR" {int(skip_lines)} <<\'{follower_delim}\'\n'
+        f"{_REMOTE_LOG_FOLLOWER_PY}\n"
+        f"{follower_delim}\n"
+    )
+
+
+def build_remote_job_attach_wrapper(job_dir: str, *, skip_lines: int) -> str:
+    """Build an attach script that resumes tailing an existing detached remote job."""
+    job_dir_q = shlex.quote(job_dir)
+    follower_delim = f"__COLABBY_FOLLOWER_{uuid.uuid4().hex[:12]}__"
+    return (
+        "set -eu\n"
+        f"JOB_DIR={job_dir_q}\n"
+        'if [ ! -f "$JOB_DIR/pid" ] && [ ! -f "$JOB_DIR/rc" ]; then\n'
+        f'  echo "Remote job state missing ($JOB_DIR); runtime may have restarted." >&2\n'
+        f"  exit {_JOB_STATE_MISSING_EXIT}\n"
+        "fi\n"
+        f"printf '%s\\n' '{_JOB_ATTACHED_MARKER}'\n"
+        f'python3 -u - "$JOB_DIR" {int(skip_lines)} <<\'{follower_delim}\'\n'
+        f"{_REMOTE_LOG_FOLLOWER_PY}\n"
+        f"{follower_delim}\n"
+    )
 _EXPLICIT_BALANCE_RE = re.compile(
     r"\bbalance\b[^\n0-9]*([0-9]+(?:\.[0-9]+)?)(?!\.[0-9])", re.IGNORECASE
 )
@@ -189,9 +333,16 @@ class ColabCliProvider:
 
     is_mock = False
 
-    def __init__(self, colab_bin: str, ssh_key_path: Path) -> None:
+    def __init__(
+        self,
+        colab_bin: str,
+        ssh_key_path: Path,
+        *,
+        ssh_retry_backoff_sec: tuple[float, ...] = _DEFAULT_SSH_RETRY_BACKOFF_SEC,
+    ) -> None:
         self.colab_bin = colab_bin
         self.ssh_key_path = ssh_key_path
+        self.ssh_retry_backoff_sec = ssh_retry_backoff_sec
 
     def _ensure_cli(self) -> None:
         if not Path(self.colab_bin).exists():
@@ -322,6 +473,139 @@ class ColabCliProvider:
         except Exception:
             return False
 
+    def build_ssh_command(
+        self,
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        """Build an OpenSSH command targeting `session_name` with keepalives via `--proxy-mode`."""
+        resolved_sock = sock_path or control_socket_path(session_name)
+        if use_control_master:
+            return [
+                "ssh",
+                "-S",
+                str(resolved_sock),
+                "-o",
+                "BatchMode=yes",
+                "root@colab",
+                "bash",
+                "-s",
+            ]
+        self._ensure_cli()
+        key_path = self.ensure_ssh_key()
+        force_flag = " --force" if force else ""
+        proxy_cmd = (
+            f"{shlex.quote(self.colab_bin)} ssh --proxy-mode{force_flag} "
+            f"-s {shlex.quote(session_name)} -i {shlex.quote(str(key_path))}"
+        )
+        return [
+            "ssh",
+            "-i",
+            str(key_path),
+            "-o",
+            f"ProxyCommand={proxy_cmd}",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=4",
+            "-o",
+            "ConnectTimeout=25",
+            "root@colab",
+            "bash",
+            "-s",
+        ]
+
+    async def _exec_ssh_payload(
+        self,
+        cmd: list[str],
+        payload: str,
+        *,
+        on_log: LogCallback | None,
+        phase: str,
+        stdout_lines: list[str],
+        stderr_lines: list[str],
+    ) -> tuple[int, bool, int, str]:
+        """Execute `payload` over `cmd`, tracking detached job start and exact streamed lines."""
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=1024 * 1024,
+        )
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        stdout_reader = proc.stdout
+        stderr_reader = proc.stderr
+
+        job_attached = False
+        streamed_job_lines = 0
+        detected_gpu = ""
+
+        async def _read_stdout() -> None:
+            nonlocal job_attached, streamed_job_lines, detected_gpu
+            while True:
+                raw_line = await stdout_reader.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not job_attached and line in (_JOB_STARTED_MARKER, _JOB_ATTACHED_MARKER):
+                    job_attached = True
+                    continue
+                if job_attached:
+                    streamed_job_lines += 1
+                stdout_lines.append(line)
+                gpu_match = _GPU_MARKER_RE.search(line)
+                if gpu_match:
+                    detected_gpu = gpu_match.group(1).strip()
+                if on_log is not None and line:
+                    await on_log(phase, "info", line)
+
+        async def _read_stderr() -> None:
+            while True:
+                raw_line = await stderr_reader.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    continue
+                stderr_lines.append(line)
+                if on_log is not None:
+                    await on_log(phase, "warning", line)
+
+        try:
+            proc.stdin.write(payload.encode("utf-8"))
+            with suppress(BrokenPipeError, ConnectionResetError):
+                await proc.stdin.drain()
+            with suppress(OSError):
+                proc.stdin.close()
+
+            await asyncio.gather(_read_stdout(), _read_stderr())
+            rc = await proc.wait()
+            return rc, job_attached, streamed_job_lines, detected_gpu
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+            raise
+
     async def run_remote_script(
         self,
         session_name: str,
@@ -330,62 +614,94 @@ class ColabCliProvider:
         on_log: LogCallback | None = None,
         phase: str = "remote",
     ) -> RemoteExecResult:
-        """Stream a bash script over SSH (multiplexed via ControlMaster when open, else colab ssh)."""
+        """Run a bash script detached over keepalive SSH, re-attaching automatically on exit 255."""
         sock_path = control_socket_path(session_name)
-        if await self._has_control_master(sock_path):
-            cmd = [
-                "ssh",
-                "-S",
-                str(sock_path),
-                "-o",
-                "BatchMode=yes",
-                "root@colab",
-                "bash",
-                "-s",
-            ]
-        else:
-            self._ensure_cli()
-            key_path = self.ensure_ssh_key()
-            cmd = [
-                self.colab_bin,
-                "ssh",
-                "-s",
-                session_name,
-                "-i",
-                str(key_path),
-                "--",
-                "bash",
-                "-s",
-            ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        assert proc.stdin is not None
-        assert proc.stdout is not None
-        proc.stdin.write(script.encode("utf-8"))
-        await proc.stdin.drain()
-        proc.stdin.close()
+        job_dir = f"/tmp/colabby-job-{uuid.uuid4().hex[:8]}"
 
-        lines: list[str] = []
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
         detected_gpu = ""
-        while True:
-            raw_line = await proc.stdout.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            lines.append(line)
-            gpu_match = _GPU_MARKER_RE.search(line)
-            if gpu_match:
-                detected_gpu = gpu_match.group(1).strip()
-            if on_log is not None and line:
-                await on_log(phase, "info", line)
+        job_started = False
+        job_lines_seen = 0
+        force_next = False
+        max_attempts = 1 + len(self.ssh_retry_backoff_sec)
+        last_rc = 255
 
-        rc = await proc.wait()
+        for attempt in range(max_attempts):
+            attempt_stderr_start = len(stderr_lines)
+            use_mux = False if force_next else await self._has_control_master(sock_path)
+            cmd = self.build_ssh_command(
+                session_name,
+                use_control_master=use_mux,
+                sock_path=sock_path,
+                force=force_next,
+            )
+            force_next = False
+            payload = (
+                build_remote_job_attach_wrapper(job_dir, skip_lines=job_lines_seen)
+                if job_started
+                else build_remote_job_launch_wrapper(job_dir, script, skip_lines=job_lines_seen)
+            )
+            rc, attached, new_lines, gpu = await self._exec_ssh_payload(
+                cmd,
+                payload,
+                on_log=on_log,
+                phase=phase,
+                stdout_lines=stdout_lines,
+                stderr_lines=stderr_lines,
+            )
+            last_rc = rc
+            if attached:
+                job_started = True
+            job_lines_seen += new_lines
+            if gpu:
+                detected_gpu = gpu
+
+            if rc != 255:
+                break
+
+            attempt_stderr = "\n".join(stderr_lines[attempt_stderr_start:])
+            if _SSH_HARD_FAILURE_RE.search(attempt_stderr):
+                break
+
+            retry_idx = attempt
+            if retry_idx >= len(self.ssh_retry_backoff_sec):
+                break
+
+            if _SSH_429_RE.search(attempt_stderr):
+                force_next = True
+
+            try:
+                live = await self.get_status(session_name)
+            except Exception:
+                live = ColabSessionInfo(name=session_name, gpu_tier=GpuTier.CPU, status="unknown")
+            if live is None:
+                if on_log is not None:
+                    await on_log(
+                        phase,
+                        "error",
+                        f"Colab runtime '{session_name}' is no longer active "
+                        "(disconnected, preempted, or out of memory).",
+                    )
+                break
+
+            delay = self.ssh_retry_backoff_sec[retry_idx]
+            action = "re-attaching to remote job" if job_started else "retrying remote command"
+            if force_next:
+                action += " with --force (clearing stale SSH session)"
+            if on_log is not None:
+                await on_log(
+                    phase,
+                    "warning",
+                    f"SSH connection dropped (exit 255); {action} in {delay:g}s "
+                    f"(attempt {retry_idx + 1}/{len(self.ssh_retry_backoff_sec)})...",
+                )
+            if delay > 0:
+                await asyncio.sleep(delay)
+
         return RemoteExecResult(
-            returncode=rc,
-            stdout="\n".join(lines),
+            returncode=last_rc,
+            stdout="\n".join(stdout_lines),
+            stderr="\n".join(stderr_lines),
             detected_gpu=detected_gpu,
         )

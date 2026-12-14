@@ -245,6 +245,9 @@ for i in $(seq 1 180); do
     echo "[llamacpp] Server ready on 127.0.0.1:{remote_port}"
     exit 0
   fi
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "[llamacpp] Still loading weights into VRAM ($((i * 2))s)..."
+  fi
   sleep 2
 done
 

@@ -488,6 +488,12 @@ class SessionOrchestrator:
                 phase="engine",
             )
             if exec_res.returncode != 0:
+                if exec_res.returncode == 255:
+                    raise ColabError(
+                        "Remote startup failed with exit code 255 "
+                        "(SSH connection to Colab runtime closed and could not re-attach — "
+                        "the Colab VM may have been preempted, ran out of RAM/VRAM, or lost its proxy tunnel)"
+                    )
                 raise ColabError(f"Remote startup failed with exit code {exec_res.returncode}")
 
             if exec_res.detected_gpu:
@@ -582,6 +588,11 @@ class SessionOrchestrator:
                 phase="prep",
             )
             if res.returncode != 0:
+                if res.returncode == 255:
+                    raise ColabError(
+                        "CPU prep script exited with code 255 "
+                        "(SSH connection to Colab runtime closed and could not re-attach)"
+                    )
                 raise ColabError(f"CPU prep script exited with code {res.returncode}")
 
             if self.provider.is_mock:

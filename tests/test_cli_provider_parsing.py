@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import ast
+import asyncio
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
 from colabby.colab.cli_provider import (
+    _REMOTE_LOG_FOLLOWER_PY,
+    ColabCliProvider,
     build_new_session_args,
+    build_remote_job_attach_wrapper,
+    build_remote_job_launch_wrapper,
     classify_allocation_error,
     clean_rich_output,
     parse_sessions_output,
     parse_usage_output,
 )
+from colabby.colab.provider import ColabSessionInfo
 from colabby.schemas import GpuTier
 
 
@@ -118,3 +131,314 @@ def test_parse_sessions_ignores_colab_cli_notice_banners() -> None:
 [colab] No active sessions found on server.
 """
     assert parse_sessions_output(empty_with_banner) == []
+
+
+def test_build_ssh_command_uses_proxy_mode_keepalives_and_control_master(
+    tmp_path: Path,
+) -> None:
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_key = tmp_path / "id_ed25519_colab"
+    fake_key.write_text("dummy", encoding="utf-8")
+    provider = ColabCliProvider(str(fake_colab), fake_key)
+
+    direct_cmd = provider.build_ssh_command("colabby-abc123", use_control_master=False)
+    assert direct_cmd[0] == "ssh"
+    assert direct_cmd[-3:] == ["root@colab", "bash", "-s"]
+    assert "ServerAliveInterval=15" in direct_cmd
+    assert "ServerAliveCountMax=4" in direct_cmd
+    assert "ConnectTimeout=25" in direct_cmd
+    assert any(
+        arg.startswith("ProxyCommand=") and "ssh --proxy-mode" in arg and "colabby-abc123" in arg
+        for arg in direct_cmd
+    )
+
+    sock = tmp_path / "cb-ssh-test.sock"
+    mux_cmd = provider.build_ssh_command(
+        "colabby-abc123", use_control_master=True, sock_path=sock
+    )
+    assert mux_cmd == ["ssh", "-S", str(sock), "-o", "BatchMode=yes", "root@colab", "bash", "-s"]
+
+
+def test_remote_job_wrappers_are_valid_bash_and_python() -> None:
+    ast.parse(_REMOTE_LOG_FOLLOWER_PY)
+    launch = build_remote_job_launch_wrapper("/tmp/colabby-job-test", "echo 'hi there'\n")
+    attach = build_remote_job_attach_wrapper("/tmp/colabby-job-test", skip_lines=3)
+    for snippet in (launch, attach):
+        check = subprocess.run(
+            ["bash", "-n"],
+            input=snippet,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check.returncode == 0, check.stderr
+
+
+@pytest.mark.asyncio
+async def test_run_remote_script_reattaches_after_ssh_255_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a mid-run SSH disconnect (exit 255) seamlessly re-attaches without duplicates."""
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_key = tmp_path / "id_ed25519"
+    fake_key.write_text("dummy", encoding="utf-8")
+
+    provider = ColabCliProvider(
+        str(fake_colab),
+        fake_key,
+        ssh_retry_backoff_sec=(0.05, 0.05),
+    )
+
+    # Helper script emulating SSH: first call forwards lines up to "STEP1" then simulates
+    # an abrupt SSH proxy drop (exit 255); second call runs local bash -s to completion.
+    drop_sim = tmp_path / "sim_ssh.py"
+    drop_sim.write_text(
+        """
+import subprocess, sys
+
+mode = sys.argv[1]
+payload = sys.stdin.buffer.read()
+proc = subprocess.Popen(
+    ["bash", "-s"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+assert proc.stdin is not None and proc.stdout is not None
+proc.stdin.write(payload)
+proc.stdin.close()
+
+if mode == "drop":
+    for raw in proc.stdout:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+        if b"STEP1" in raw:
+            proc.terminate()
+            sys.stderr.write("Connection to colab-runtime closed by remote host.\\n")
+            sys.stderr.write("client_loop: send disconnect: Broken pipe\\n")
+            sys.stderr.flush()
+            sys.exit(255)
+    sys.exit(proc.wait())
+else:
+    for raw in proc.stdout:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+    err = proc.stderr.read() if proc.stderr else b""
+    if err:
+        sys.stderr.buffer.write(err)
+        sys.stderr.buffer.flush()
+    sys.exit(proc.wait())
+""".strip(),
+        encoding="utf-8",
+    )
+
+    calls = 0
+
+    def fake_build_ssh_command(
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        nonlocal calls
+        del session_name, use_control_master, sock_path, force
+        calls += 1
+        mode = "drop" if calls == 1 else "ok"
+        return [sys.executable, str(drop_sim), mode]
+
+    async def fake_has_cm(_sock: Path) -> bool:
+        return False
+
+    async def fake_status(session_name: str) -> ColabSessionInfo | None:
+        return ColabSessionInfo(name=session_name, gpu_tier=GpuTier.L4, status="active")
+
+    monkeypatch.setattr(provider, "build_ssh_command", fake_build_ssh_command)
+    monkeypatch.setattr(provider, "_has_control_master", fake_has_cm)
+    monkeypatch.setattr(provider, "get_status", fake_status)
+
+    events: list[tuple[str, str, str]] = []
+
+    async def on_log(ph: str, lvl: str, msg: str) -> None:
+        events.append((ph, lvl, msg))
+
+    remote_script = """#!/usr/bin/env bash
+set -euo pipefail
+echo "COLABBY_GPU=NVIDIA L4"
+echo "STEP1"
+sleep 0.6
+echo "STEP2"
+echo "STEP3"
+"""
+    res = await provider.run_remote_script("colabby-test", remote_script, on_log=on_log, phase="engine")
+    assert res.returncode == 0
+    assert calls == 2
+    assert res.detected_gpu == "NVIDIA L4"
+    lines = [line for line in res.stdout.splitlines() if line.startswith("STEP")]
+    assert lines == ["STEP1", "STEP2", "STEP3"]
+    assert any("re-attaching to remote job" in msg for _, lvl, msg in events if lvl == "warning")
+
+
+@pytest.mark.asyncio
+async def test_run_remote_script_stops_immediately_when_runtime_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exit 255 fails fast when `colab status` reports the runtime is gone."""
+    provider = ColabCliProvider(
+        "colab",
+        tmp_path / "id_ed25519",
+        ssh_retry_backoff_sec=(0.01, 0.01, 0.01),
+    )
+    calls = 0
+
+    def fake_build_ssh_command(
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        nonlocal calls
+        del session_name, use_control_master, sock_path, force
+        calls += 1
+        return [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('Connection to colab-runtime closed by remote host.\\n'); sys.exit(255)",
+        ]
+
+    async def fake_has_cm(_sock: Path) -> bool:
+        return False
+
+    async def fake_status(_session_name: str) -> ColabSessionInfo | None:
+        return None
+
+    monkeypatch.setattr(provider, "build_ssh_command", fake_build_ssh_command)
+    monkeypatch.setattr(provider, "_has_control_master", fake_has_cm)
+    monkeypatch.setattr(provider, "get_status", fake_status)
+
+    events: list[tuple[str, str, str]] = []
+
+    async def on_log(ph: str, lvl: str, msg: str) -> None:
+        events.append((ph, lvl, msg))
+
+    res = await provider.run_remote_script("colabby-dead", "echo hello", on_log=on_log, phase="engine")
+    assert res.returncode == 255
+    assert calls == 1
+    assert any("is no longer active" in msg for _, lvl, msg in events if lvl == "error")
+
+
+@pytest.mark.asyncio
+async def test_run_remote_script_does_not_retry_non_255_script_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify genuine remote script errors (e.g., exit 1) return immediately without retry."""
+    provider = ColabCliProvider(
+        "colab",
+        tmp_path / "id_ed25519",
+        ssh_retry_backoff_sec=(0.01, 0.01),
+    )
+    calls = 0
+
+    def fake_build_ssh_command(
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        nonlocal calls
+        del session_name, use_control_master, sock_path, force
+        calls += 1
+        return ["bash", "-s"]
+
+    async def fake_has_cm(_sock: Path) -> bool:
+        return False
+
+    monkeypatch.setattr(provider, "build_ssh_command", fake_build_ssh_command)
+    monkeypatch.setattr(provider, "_has_control_master", fake_has_cm)
+
+    res = await provider.run_remote_script("colabby-fail", "echo 'boom' >&2; exit 42", phase="engine")
+    assert res.returncode == 42
+    assert calls == 1
+    assert "boom" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_run_remote_script_uses_force_after_429_and_fails_fast_on_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify HTTP 429 triggers `--force` retry while HTTP 403 fails fast without retrying."""
+    fake_colab = tmp_path / "colab"
+    fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_key = tmp_path / "id_ed25519"
+    fake_key.write_text("dummy", encoding="utf-8")
+    provider = ColabCliProvider(
+        str(fake_colab),
+        fake_key,
+        ssh_retry_backoff_sec=(0.01, 0.01),
+    )
+
+    force_cmd = provider.build_ssh_command("colabby-429", force=True)
+    assert any("ssh --proxy-mode --force" in arg for arg in force_cmd)
+
+    # 1. HTTP 403 fails fast in 1 attempt
+    calls_403 = 0
+
+    def cmd_403(
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        nonlocal calls_403
+        del session_name, use_control_master, sock_path, force
+        calls_403 += 1
+        return [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('[colab] Forbidden (HTTP 403): refused\\n'); sys.exit(255)",
+        ]
+
+    async def fake_has_cm(_sock: Path) -> bool:
+        return False
+
+    async def fake_status(session_name: str) -> ColabSessionInfo | None:
+        return ColabSessionInfo(name=session_name, gpu_tier=GpuTier.A100, status="active")
+
+    monkeypatch.setattr(provider, "build_ssh_command", cmd_403)
+    monkeypatch.setattr(provider, "_has_control_master", fake_has_cm)
+    monkeypatch.setattr(provider, "get_status", fake_status)
+
+    res_403 = await provider.run_remote_script("colabby-403", "echo hi", phase="engine")
+    assert res_403.returncode == 255
+    assert calls_403 == 1
+
+    # 2. HTTP 429 retries with force=True on the next attempt and succeeds
+    seen_force: list[bool] = []
+
+    def cmd_429(
+        session_name: str,
+        *,
+        use_control_master: bool = False,
+        sock_path: Path | None = None,
+        force: bool = False,
+    ) -> list[str]:
+        del session_name, use_control_master, sock_path
+        seen_force.append(force)
+        if len(seen_force) == 1:
+            return [
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('[colab] Already-active SSH session (HTTP 429)\\n'); sys.exit(255)",
+            ]
+        return ["bash", "-s"]
+
+    monkeypatch.setattr(provider, "build_ssh_command", cmd_429)
+    res_429 = await provider.run_remote_script("colabby-429", "echo recovered", phase="engine")
+    assert res_429.returncode == 0
+    assert seen_force == [False, True]
+    assert "recovered" in res_429.stdout

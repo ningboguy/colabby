@@ -121,5 +121,5 @@ if __name__ == "__main__":
     http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 METRICS_PY
 if ! curl -fsS http://127.0.0.1:{port}/metrics >/dev/null 2>&1; then
-  nohup python3 /tmp/colabby_metrics.py > /tmp/colabby_metrics.log 2>&1 &
+  nohup python3 /tmp/colabby_metrics.py > /tmp/colabby_metrics.log 2>&1 < /dev/null &
 fi"""

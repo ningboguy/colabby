@@ -160,7 +160,7 @@ cd /content/ComfyUI
 nohup python3 /content/ComfyUI/main.py \\
   --listen 127.0.0.1 \\
   --port {remote_port} \\
-  --disable-auto-launch > /tmp/comfyui.log 2>&1 &
+  --disable-auto-launch > /tmp/comfyui.log 2>&1 < /dev/null &
 SRV_PID=$!
 
 for i in $(seq 1 120); do
@@ -172,6 +172,9 @@ for i in $(seq 1 120); do
   if curl -fsS http://127.0.0.1:{remote_port}/system_stats >/dev/null 2>&1; then
     echo "[comfyui] Ready on 127.0.0.1:{remote_port}"
     exit 0
+  fi
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "[comfyui] Still initializing ComfyUI ($((i * 2))s)..."
   fi
   sleep 2
 done

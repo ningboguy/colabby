@@ -113,6 +113,9 @@ for i in $(seq 1 210); do
     echo "[vllm] Server ready on 127.0.0.1:{remote_port}"
     exit 0
   fi
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "[vllm] Still loading model and warming CUDA graphs ($((i * 2))s)..."
+  fi
   sleep 2
 done
 

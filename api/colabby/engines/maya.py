@@ -234,6 +234,9 @@ for i in $(seq 1 270); do
     echo "[maya] Server ready on 127.0.0.1:{remote_port}"
     exit 0
   fi
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "[maya] Still loading EXL3 weights into VRAM ($((i * 2))s)..."
+  fi
   sleep 2
 done
 
