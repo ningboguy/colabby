@@ -37,6 +37,46 @@ class LlamaCppRunner(EngineRunner):
         model_dir_q = shlex.quote(model_dir)
         model_dir_py = json.dumps(model_dir)
 
+        drive_bin_restore = (
+            """
+if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
+  if colabby_drive_exists "$BIN_CACHE_KEY"; then
+    echo "[llamacpp] Restoring prebuilt llama-server ($BIN_CACHE_KEY) from Drive..."
+    mkdir -p /content/llama.cpp/build/bin
+    colabby_drive_pull "$BIN_CACHE_KEY" /content/llama.cpp/build/bin
+    chmod +x /content/llama.cpp/build/bin/llama-server || true
+    ldconfig -n /content/llama.cpp/build/bin || true
+    for f in /content/llama.cpp/build/bin/lib*.so.1; do
+      [ -e "$f" ] && ln -sf "$(basename "$f")" "${f%.1}"
+    done
+    if ! LD_LIBRARY_PATH="/content/llama.cpp/build/bin:${LD_LIBRARY_PATH:-}" /content/llama.cpp/build/bin/llama-server --version >/dev/null 2>&1; then
+      echo "[llamacpp] Restored binary failed self-check; will rebuild."
+      rm -f /content/llama.cpp/build/bin/llama-server
+    fi
+  fi
+fi
+""".strip()
+            if use_drive_cache
+            else ""
+        )
+
+        drive_bin_save_prebuilt = (
+            """          echo "[llamacpp] Prebuilt $PRE_TAG verified! Caching to Drive ($BIN_CACHE_KEY)..."
+          mkdir -p /tmp/llama-prebuilt/upload
+          for f in /content/llama.cpp/build/bin/*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && cp "$f" /tmp/llama-prebuilt/upload/
+          done
+          colabby_drive_push /tmp/llama-prebuilt/upload "$BIN_CACHE_KEY" || true"""
+            if (use_drive_cache or save_to_drive)
+            else '          echo "[llamacpp] Prebuilt $PRE_TAG verified!"'
+        )
+
+        drive_bin_save_source = (
+            '  colabby_drive_push /content/llama.cpp/build/bin "$BIN_CACHE_KEY" || true'
+            if (use_drive_cache or save_to_drive)
+            else ""
+        )
+
         drive_model_restore = (
             f"""
 if [ -z "$(find {model_dir_q} -name '*.gguf' 2>/dev/null | head -n1)" ] && colabby_drive_exists "models/{model.slug}"; then
@@ -74,7 +114,7 @@ BIN_CACHE_KEY="bins/llamacpp-sm$GPU_CC"
 echo "COLABBY_GPU=$GPU_NAME"
 
 {hf_env_sh}
-{drive_helpers_sh}
+{drive_helpers_sh if (use_drive_cache or save_to_drive) else ""}
 
 if ! python3 -c "import huggingface_hub" 2>/dev/null; then
   pip -q install -U huggingface_hub hf_transfer
@@ -85,22 +125,7 @@ for d in /content/models/*; do
   [ -d "$d" ] && [ "$(basename "$d")" != {slug_q} ] && rm -rf "$d"
 done
 
-if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
-  if colabby_drive_exists "$BIN_CACHE_KEY"; then
-    echo "[llamacpp] Restoring prebuilt llama-server ($BIN_CACHE_KEY) from Drive..."
-    mkdir -p /content/llama.cpp/build/bin
-    colabby_drive_pull "$BIN_CACHE_KEY" /content/llama.cpp/build/bin
-    chmod +x /content/llama.cpp/build/bin/llama-server || true
-    ldconfig -n /content/llama.cpp/build/bin || true
-    for f in /content/llama.cpp/build/bin/lib*.so.1; do
-      [ -e "$f" ] && ln -sf "$(basename "$f")" "${{f%.1}}"
-    done
-    if ! LD_LIBRARY_PATH="/content/llama.cpp/build/bin:${{LD_LIBRARY_PATH:-}}" /content/llama.cpp/build/bin/llama-server --version >/dev/null 2>&1; then
-      echo "[llamacpp] Restored binary failed self-check; will rebuild."
-      rm -f /content/llama.cpp/build/bin/llama-server
-    fi
-  fi
-fi
+{drive_bin_restore}
 
 if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
   echo "[llamacpp] Checking official prebuilt llama.cpp CUDA release..."
@@ -153,12 +178,7 @@ PY
           [ -e "$f" ] && ln -sf "$(basename "$f")" "${{f%.1}}"
         done
         if LD_LIBRARY_PATH="/content/llama.cpp/build/bin:${{LD_LIBRARY_PATH:-}}" /content/llama.cpp/build/bin/llama-server --version >/dev/null 2>&1; then
-          echo "[llamacpp] Prebuilt $PRE_TAG verified! Caching to Drive ($BIN_CACHE_KEY)..."
-          mkdir -p /tmp/llama-prebuilt/upload
-          for f in /content/llama.cpp/build/bin/*; do
-            [ -f "$f" ] && [ ! -L "$f" ] && cp "$f" /tmp/llama-prebuilt/upload/
-          done
-          colabby_drive_push /tmp/llama-prebuilt/upload "$BIN_CACHE_KEY" || true
+{drive_bin_save_prebuilt}
         else
           echo "[llamacpp] Prebuilt binary failed self-check; falling back to source build."
           rm -rf /content/llama.cpp/build/bin
@@ -194,7 +214,7 @@ if [ ! -x /content/llama.cpp/build/bin/llama-server ]; then
     -DLLAMA_BUILD_SERVER=ON \\
     -DLLAMA_BUILD_TESTS=OFF
   cmake --build /content/llama.cpp/build --target llama-server -j "$BUILD_JOBS"
-  colabby_drive_push /content/llama.cpp/build/bin "$BIN_CACHE_KEY" || true
+{drive_bin_save_source}
 fi
 
 {drive_model_restore}

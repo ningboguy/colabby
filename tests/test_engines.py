@@ -233,24 +233,270 @@ def test_inline_python_heredocs_parse_cleanly(tmp_path: Path) -> None:
                 assert "= null" not in block, f"JSON null leaked into Python block for {model.slug}"
 
 
-def test_drive_vault_remote_helpers_include_stats_and_multithread(tmp_path: Path) -> None:
-    """Verify remote rclone helpers emit multi-thread pull flags and 5s one-line stats."""
-    cfg = Settings(colabby_data_dir=str(tmp_path / "data"), gpu_real_enabled=False)
+def test_drive_vault_remote_helpers_use_pure_python_drive_v3(tmp_path: Path) -> None:
+    """Verify remote Drive helpers use pure Python Drive v3 API instead of rclone inside Colab."""
+    import io
+    import json
+    import subprocess
+    import sys
+    import types
+    import urllib.error
+    import urllib.parse
+
+    from colabby.drive.vault import _DRIVE_AUTH_EXIT_CODE, _REMOTE_DRIVE_HELPER_PY
+    from colabby.orchestrator import parse_transfer_progress
+
+    ast.parse(_REMOTE_DRIVE_HELPER_PY)
+
+    rclone_conf = tmp_path / "rclone.conf"
+    rclone_conf.write_text(
+        '[gdrive]\ntype = drive\nclient_id = cid-1\nclient_secret = csec-1\n'
+        'token = {"access_token":"tok-old","refresh_token":"ref-1","expiry":"2020-01-01T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
+
+    cfg = Settings(colabby_data_dir=str(tmp_path / "data"), gpu_real_enabled=True)
     db = Database(cfg.db_path)
     vault = DriveVault(
         db=db,
         rclone_bin="rclone",
         remote="gdrive",
         root_folder="Colabby",
-        gpu_real_enabled=False,
+        gpu_real_enabled=True,
     )
+    oauth = vault.extract_remote_oauth_config(rclone_conf)
+    assert oauth is not None
+    assert oauth["client_id"] == "cid-1"
+    assert oauth["refresh_token"] == "ref-1"
+
     helpers = vault.build_remote_sync_helpers()
-    assert "--multi-thread-streams 8" in helpers
-    assert "--multi-thread-cutoff 64M" in helpers
-    assert "--drive-chunk-size 32M --buffer-size 16M" in helpers
-    assert "--stats 5s" in helpers
-    assert "--stats-one-line" in helpers
-    assert "--stats-log-level NOTICE" in helpers
+    assert "rclone.org/install.sh" not in helpers
+    assert "rclone copy" not in helpers
+    assert "rclone lsf" not in helpers
+    assert "/tmp/colabby_drive.py" in helpers
+    assert "rclone config reconnect gdrive:" in helpers
+    syntax = subprocess.run(["bash", "-n"], input=helpers, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # Execute the generated Drive v3 helper in-process against an offline mock opener (no sockets).
+    mod = types.ModuleType("colabby_drive_test")
+    exec(
+        _REMOTE_DRIVE_HELPER_PY.replace(
+            "UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024", "UPLOAD_CHUNK_BYTES = 4"
+        ),
+        mod.__dict__,
+    )
+
+    next_id = [1]
+    items: dict[str, dict[str, object]] = {}
+    sessions: dict[str, dict[str, object]] = {}
+    fail_auth = [False]
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+            super().__init__(body)
+            self.status = status
+            self.headers = headers or {}
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def _fake_open(req: object, timeout: float = 30) -> _FakeResp:
+        del timeout
+        url: str = getattr(req, "full_url")
+        method: str = getattr(req, "get_method")()
+        raw: bytes = getattr(req, "data") or b""
+        hdrs: dict[str, str] = {k.lower(): v for k, v in getattr(req, "header_items")()}
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/token":
+            if fail_auth[0]:
+                raise urllib.error.HTTPError(
+                    url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"invalid_grant"}')  # type: ignore[arg-type]
+                )
+            return _FakeResp(200, b'{"access_token":"tok-fresh","expires_in":3600}')
+
+        if method == "POST" and parsed.path == "/drive/v3/files":
+            meta = json.loads(raw.decode("utf-8"))
+            nid = f"id-{next_id[0]}"
+            next_id[0] += 1
+            items[nid] = {
+                "id": nid,
+                "name": meta["name"],
+                "mimeType": meta["mimeType"],
+                "parents": meta["parents"],
+                "data": b"",
+            }
+            return _FakeResp(200, json.dumps({"id": nid}).encode("utf-8"))
+
+        if method == "POST" and parsed.path == "/upload/drive/v3/files":
+            meta = json.loads(raw.decode("utf-8"))
+            sid = f"sess-{next_id[0]}"
+            next_id[0] += 1
+            sessions[sid] = {"parent": meta["parents"][0], "name": meta["name"], "buf": bytearray()}
+            return _FakeResp(200, b"", {"Location": f"https://mock.drive/upload/session/{sid}"})
+
+        if method == "PUT" and parsed.path.startswith("/upload/session/"):
+            sid = parsed.path.rsplit("/", 1)[-1]
+            sess = sessions[sid]
+            buf: bytearray = sess["buf"]  # type: ignore[assignment]
+            cr = hdrs.get("content-range", "")
+            if not cr:
+                total = 0
+                end = -1
+            else:
+                rng_part, total_str = cr.replace("bytes ", "").split("/")
+                start_str, end_str = rng_part.split("-")
+                total = int(total_str)
+                end = int(end_str)
+                assert int(start_str) == len(buf)
+                buf.extend(raw)
+            if total == 0 or end + 1 >= total:
+                nid = f"file-{next_id[0]}"
+                next_id[0] += 1
+                items[nid] = {
+                    "id": nid,
+                    "name": sess["name"],
+                    "mimeType": "application/octet-stream",
+                    "parents": [sess["parent"]],
+                    "data": bytes(buf),
+                }
+                return _FakeResp(200, json.dumps({"id": nid}).encode("utf-8"))
+            raise urllib.error.HTTPError(
+                url,
+                308,
+                "Resume Incomplete",
+                {"Range": f"bytes=0-{len(buf) - 1}"},  # type: ignore[arg-type]
+                io.BytesIO(b""),
+            )
+
+        if method == "GET" and parsed.path.startswith("/drive/v3/files/") and qs.get("alt") == ["media"]:
+            fid = parsed.path.rsplit("/", 1)[-1]
+            data: bytes = items[fid]["data"]  # type: ignore[assignment]
+            return _FakeResp(200, data)
+
+        if method == "GET" and parsed.path == "/drive/v3/files":
+            q = (qs.get("q") or [""])[0]
+            m_parent = re.search(r"'([^']+)' in parents", q)
+            m_name = re.search(r"name = '([^']+)'", q)
+            want_folder = "application/vnd.google-apps.folder" in q
+            parent_id = m_parent.group(1) if m_parent else ""
+            want_name = m_name.group(1) if m_name else None
+            matched = []
+            for it in items.values():
+                if parent_id not in it["parents"]:  # type: ignore[operator]
+                    continue
+                if want_name is not None and it["name"] != want_name:
+                    continue
+                if want_folder and it["mimeType"] != "application/vnd.google-apps.folder":
+                    continue
+                data_bytes: bytes = it["data"]  # type: ignore[assignment]
+                matched.append(
+                    {
+                        "id": it["id"],
+                        "name": it["name"],
+                        "mimeType": it["mimeType"],
+                        "size": str(len(data_bytes)),
+                    }
+                )
+            return _FakeResp(200, json.dumps({"files": matched}).encode("utf-8"))
+
+        raise AssertionError(f"Unexpected mock request: {method} {url}")
+
+    mod.urllib.request.urlopen = _fake_open  # type: ignore[attr-defined]
+    mod._NO_REDIRECT_OPENER.open = _fake_open  # type: ignore[attr-defined]
+
+    oauth_file = tmp_path / "drive_oauth.json"
+    oauth_file.write_text(
+        json.dumps(
+            {
+                **oauth,
+                "api_base": "https://mock.drive",
+                "token_url": "https://mock.drive/token",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _run_helper(*args: str) -> tuple[int, str]:
+        old_argv = sys.argv
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        sys.argv = ["colabby_drive.py", *args]
+        sys.stdout = buf
+        try:
+            rc = int(mod.main())
+        finally:
+            sys.argv = old_argv
+            sys.stdout = old_stdout
+        return rc, buf.getvalue()
+
+    # 1. exists returns 1 before upload
+    rc_missing, _ = _run_helper("exists", str(oauth_file), "Colabby", "models/demo")
+    assert rc_missing == 1
+
+    # 2. push multi-chunk (308) file + empty file + nested file
+    src_dir = tmp_path / "src"
+    (src_dir / "sub").mkdir(parents=True)
+    (src_dir / "weights.bin").write_bytes(b"0123456789abcdef")
+    (src_dir / "empty.txt").write_bytes(b"")
+    (src_dir / "sub" / "meta.json").write_text('{"ok":true}', encoding="utf-8")
+
+    rc_push, out_push = _run_helper("push", str(oauth_file), "Colabby", str(src_dir), "models/demo")
+    assert rc_push == 0
+    assert any(parse_transfer_progress(line) for line in out_push.splitlines())
+
+    # 3. exists now returns 0
+    rc_found, _ = _run_helper("exists", str(oauth_file), "Colabby", "models/demo")
+    assert rc_found == 0
+
+    # 4. pull restores exact contents
+    dst_dir = tmp_path / "dst"
+    rc_pull, out_pull = _run_helper("pull", str(oauth_file), "Colabby", "models/demo", str(dst_dir))
+    assert rc_pull == 0
+    assert any(parse_transfer_progress(line) for line in out_pull.splitlines())
+    assert (dst_dir / "weights.bin").read_bytes() == b"0123456789abcdef"
+    assert (dst_dir / "empty.txt").read_bytes() == b""
+    assert (dst_dir / "sub" / "meta.json").read_text(encoding="utf-8") == '{"ok":true}'
+
+    # 5. expired/revoked OAuth returns _DRIVE_AUTH_EXIT_CODE (41)
+    fail_auth[0] = True
+    rc_auth, _ = _run_helper("exists", str(oauth_file), "Colabby", "models/demo")
+    assert rc_auth == _DRIVE_AUTH_EXIT_CODE
+
+
+def test_llamacpp_ephemeral_skips_drive_cache_completely() -> None:
+    """Verify ephemeral llama.cpp launches never invoke Drive restore or push."""
+    import subprocess
+
+    runner = get_engine_runner(EngineType.LLAMACPP)
+    model = ModelRecord(
+        slug="qwen4-35b-a3b-obliterated",
+        name="Qwen4 35B",
+        hf_repo="OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+        engine=EngineType.LLAMACPP,
+        recommended_gpu=GpuTier.A100,
+        storage_policy=StoragePolicy.EPHEMERAL_HF,
+        engine_config={"gguf_pattern": "*Q4_K_M*.gguf"},
+    )
+    script = runner.build_launch_script(
+        model=model,
+        context_length=32768,
+        remote_port=8090,
+        use_drive_cache=False,
+        save_to_drive=False,
+        drive_helpers_sh="# SHOULD_NOT_APPEAR",
+    )
+    assert "SHOULD_NOT_APPEAR" not in script
+    assert "colabby_drive_exists" not in script
+    assert "colabby_drive_pull" not in script
+    assert "colabby_drive_push" not in script
+    syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
 
 
 def test_parse_transfer_progress() -> None:
@@ -317,6 +563,7 @@ def test_engine_drive_save_is_non_fatal_and_bash_valid(tmp_path: Path) -> None:
     helpers = vault.build_remote_sync_helpers()
     assert "rclone config reconnect gdrive:" in helpers
     assert "invalid_grant" in helpers
+    assert "/tmp/colabby_drive.py" in helpers
 
     models = [
         _maya_model(),
