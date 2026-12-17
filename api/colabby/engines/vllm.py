@@ -36,6 +36,8 @@ class VllmRunner(EngineRunner):
         model_dir_py = json.dumps(model_dir)
         quant = str(model.engine_config.get("quantization") or "")
         quant_flag = f"--quantization {shlex.quote(quant)} " if quant else ""
+        enable_prefix_caching = model.engine_config.get("enable_prefix_caching", True) is not False
+        prefix_cache_flag = "--enable-prefix-caching " if enable_prefix_caching else ""
 
         drive_restore = (
             f"""
@@ -100,7 +102,7 @@ nohup vllm serve {model_dir_py} \\
   --port {remote_port} \\
   --served-model-name {slug_q} \\
   --max-model-len {context_length} \\
-  {quant_flag}> /content/vllm-server.log 2>&1 < /dev/null &
+  {prefix_cache_flag}{quant_flag}> /content/vllm-server.log 2>&1 < /dev/null &
 SRV_PID=$!
 
 for i in $(seq 1 210); do

@@ -69,6 +69,39 @@ WORKFLOW_PRESETS: list[MediaWorkflowPreset] = [
         defaults={"width": 1024, "height": 1024, "steps": 24, "cfg": 3.5},
     ),
     MediaWorkflowPreset(
+        id="qwen-image-2.1-t2i",
+        name="Qwen-Image-2.1 (Text → Image · 2K · ZH/EN)",
+        kind=MediaKind.IMAGE,
+        mode="t2i",
+        model_slug="qwen-image-2.1-int8",
+        recommended_gpu=GpuTier.L4,
+        description="Native Qwen-Image-2.1 INT8 ConvRot with Qwen3-VL 8B (Chinese & English prompts, up to 2K) on L4/A100/G4.",
+        requires_image=False,
+        defaults={"width": 1024, "height": 1024, "steps": 40, "cfg": 1.0},
+    ),
+    MediaWorkflowPreset(
+        id="qwen-image-2.1-edit",
+        name="Qwen-Image-2.1 (Instruction Image Edit · ZH/EN)",
+        kind=MediaKind.IMAGE,
+        mode="i2i",
+        model_slug="qwen-image-2.1-int8",
+        recommended_gpu=GpuTier.L4,
+        description="Instruction-based image editing (reference <image1>, full denoise=1.0) using QwenImage21Cache.",
+        requires_image=True,
+        defaults={"width": 1024, "height": 1024, "steps": 40, "cfg": 1.0, "denoise": 1.0},
+    ),
+    MediaWorkflowPreset(
+        id="qwen-image-2.1-rgba",
+        name="Qwen-Image-2.1 (Transparent RGBA PNG · ZH/EN)",
+        kind=MediaKind.IMAGE,
+        mode="t2i",
+        model_slug="qwen-image-2.1-int8",
+        recommended_gpu=GpuTier.L4,
+        description="Generate isolated subjects with a native alpha channel and transparent PNG background.",
+        requires_image=False,
+        defaults={"width": 1024, "height": 1024, "steps": 40, "cfg": 1.0},
+    ),
+    MediaWorkflowPreset(
         id="ltx-video-t2v",
         name="LTX-Video 2B (Text → Video · Fast)",
         kind=MediaKind.VIDEO,
@@ -195,6 +228,9 @@ def compile_comfyui_prompt(
             elif cls_type == "CLIPTextEncode" and prompt_text and not injected_prompt:
                 inputs["text"] = prompt_text
                 injected_prompt = True
+            elif cls_type == "TextEncodeQwenImage21" and prompt_text and not injected_prompt:
+                inputs["prompt"] = prompt_text
+                injected_prompt = True
             elif cls_type in ("LoraLoaderModelOnly", "LoraLoader") and lora_name:
                 inputs["lora_name"] = lora_name
                 inputs["strength_model"] = req.lora_strength
@@ -262,6 +298,109 @@ def compile_comfyui_prompt(
         graph["9"] = {
             "class_type": "SaveImage",
             "inputs": {"images": ["8", 0], "filename_prefix": "colabby_krea2"},
+        }
+        return graph
+
+    if preset.id in ("qwen-image-2.1-t2i", "qwen-image-2.1-edit", "qwen-image-2.1-rgba"):
+        is_edit = preset.id == "qwen-image-2.1-edit"
+        is_rgba = preset.id == "qwen-image-2.1-rgba"
+        if is_edit and not uploaded_image_name:
+            raise ValueError("Qwen-Image-2.1 Edit workflow requires an uploaded input image.")
+
+        prompt_text = req.prompt.strip()
+        if is_rgba and prompt_text:
+            low_prompt = prompt_text.lower()
+            if not any(tok in low_prompt for tok in ("rgba", "transparent", "alpha", "透明")):
+                prompt_text = (
+                    f"This is an RGBA image with transparency. {prompt_text}. "
+                    "The image has an alpha channel and a transparent background."
+                )
+
+        # Qwen-Image-2.1 requires dimensions divisible by 32.
+        qwen_w = max(256, (req.width // 32) * 32)
+        qwen_h = max(256, (req.height // 32) * 32)
+
+        graph = {
+            "1": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+                    "weight_dtype": "default",
+                },
+            },
+            "2": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+                    "type": "qwen_image",
+                    "device": "default",
+                },
+            },
+            "3": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors"},
+            },
+        }
+        model_ref = _apply_lora(graph, ["1", 0], lora_name, req.lora_strength)
+
+        if is_edit:
+            edit_res = max(256, min(2048, max(qwen_w, qwen_h)))
+            graph["9"] = {"class_type": "LoadImage", "inputs": {"image": uploaded_image_name}}
+            graph["11"] = {
+                "class_type": "QwenImage21Cache",
+                "inputs": {"model": model_ref, "device": "auto", "dtype": "default"},
+            }
+            graph["4"] = {
+                "class_type": "TextEncodeQwenImage21",
+                "inputs": {
+                    "clip": ["2", 0],
+                    "prompt": prompt_text,
+                    "negative_prompt": req.negative_prompt or "",
+                    "resolution": edit_res,
+                    "vae": ["3", 0],
+                    "images.image_1": ["9", 0],
+                },
+            }
+            sampler_model_ref: list[Any] = ["11", 0]
+            latent_ref: list[Any] = ["4", 2]
+            prefix = "colabby_qwen21_edit"
+        else:
+            graph["4"] = {
+                "class_type": "TextEncodeQwenImage21",
+                "inputs": {
+                    "clip": ["2", 0],
+                    "prompt": prompt_text,
+                    "negative_prompt": req.negative_prompt or "",
+                    "resolution": 1024,
+                },
+            }
+            graph["5"] = {
+                "class_type": "EmptyLatentImage",
+                "inputs": {"width": qwen_w, "height": qwen_h, "batch_size": 1},
+            }
+            sampler_model_ref = model_ref
+            latent_ref = ["5", 0]
+            prefix = "colabby_qwen21_rgba" if is_rgba else "colabby_qwen21_t2i"
+
+        graph["6"] = {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": sampler_model_ref,
+                "positive": ["4", 0],
+                "negative": ["4", 1],
+                "latent_image": latent_ref,
+                "seed": seed,
+                "steps": req.steps,
+                "cfg": req.cfg,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        }
+        graph["7"] = {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}}
+        graph["8"] = {
+            "class_type": "SaveImage",
+            "inputs": {"images": ["7", 0], "filename_prefix": prefix},
         }
         return graph
 

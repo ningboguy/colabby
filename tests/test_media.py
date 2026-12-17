@@ -8,6 +8,7 @@ import socket
 import time
 
 from fastapi.testclient import TestClient
+import pytest
 
 from colabby.colab.mock_provider import MockColabProvider
 from colabby.colab.tunnel import _make_mock_png_bytes
@@ -241,6 +242,83 @@ def test_krea2_workflows_and_lora_compilation_and_mock_job(tmp_path: Path) -> No
                 "lora_repo": "https://huggingface.co/f23gg/Krea-2-NSFW-V5?not-for-all-audiences=true",
                 "lora_filename": "Verite_realism.safetensors",
                 "lora_strength": 0.9,
+                "run_once": True,
+            },
+        )
+        assert res.status_code == 200
+        done = _wait_job_done(client, res.json()["job"]["id"])
+        assert done["status"] == "completed"
+        assert str(done["output_files"][0]).endswith(".png")
+
+
+def test_qwen_image_2_1_workflows_compilation_and_mock_job(tmp_path: Path) -> None:
+    from colabby.media.workflows import compile_comfyui_prompt, get_workflow_preset
+    from colabby.schemas import CreateMediaJobRequest
+
+    t2i = get_workflow_preset("qwen-image-2.1-t2i")
+    edit = get_workflow_preset("qwen-image-2.1-edit")
+    rgba = get_workflow_preset("qwen-image-2.1-rgba")
+    assert t2i is not None and edit is not None and rgba is not None
+
+    # 1. Text-to-Image graph
+    t2i_req = CreateMediaJobRequest(
+        workflow_id="qwen-image-2.1-t2i",
+        prompt="A small red ceramic teapot on a wooden table",
+        width=2048,
+        height=1152,
+        steps=40,
+        cfg=1.0,
+    )
+    t2i_graph = compile_comfyui_prompt(t2i, t2i_req, seed=42)
+    assert t2i_graph["1"]["inputs"]["unet_name"] == "qwen_image_2.1_int8_convrot.safetensors"
+    assert t2i_graph["2"]["inputs"]["clip_name"] == "qwen3vl_8b_int8_convrot.safetensors"
+    assert t2i_graph["2"]["inputs"]["type"] == "qwen_image"
+    assert t2i_graph["3"]["inputs"]["vae_name"] == "qwen_image_2.1_vae_bf16.safetensors"
+    assert t2i_graph["4"]["class_type"] == "TextEncodeQwenImage21"
+    assert t2i_graph["5"]["inputs"]["width"] == 2048
+    assert t2i_graph["5"]["inputs"]["height"] == 1152
+    assert t2i_graph["6"]["inputs"]["latent_image"] == ["5", 0]
+
+    # 2. Instruction Edit graph requires uploaded image and wires QwenImage21Cache + denoise=1.0
+    edit_req = CreateMediaJobRequest(
+        workflow_id="qwen-image-2.1-edit",
+        prompt="Change the red teapot in <image1> to cobalt blue",
+        steps=40,
+        cfg=1.0,
+    )
+    with pytest.raises(ValueError, match="uploaded input image"):
+        compile_comfyui_prompt(edit, edit_req, seed=7)
+
+    edit_graph = compile_comfyui_prompt(edit, edit_req, seed=7, uploaded_image_name="ref.png")
+    assert edit_graph["9"]["class_type"] == "LoadImage"
+    assert edit_graph["9"]["inputs"]["image"] == "ref.png"
+    assert edit_graph["11"]["class_type"] == "QwenImage21Cache"
+    assert edit_graph["4"]["inputs"]["vae"] == ["3", 0]
+    assert edit_graph["4"]["inputs"]["images.image_1"] == ["9", 0]
+    assert edit_graph["6"]["inputs"]["model"] == ["11", 0]
+    assert edit_graph["6"]["inputs"]["latent_image"] == ["4", 2]
+    assert edit_graph["6"]["inputs"]["denoise"] == 1.0
+
+    # 3. Transparent RGBA graph injects RGBA transparency guidance when omitted
+    rgba_req = CreateMediaJobRequest(
+        workflow_id="qwen-image-2.1-rgba",
+        prompt="A red ceramic teapot",
+        steps=40,
+        cfg=1.0,
+    )
+    rgba_graph = compile_comfyui_prompt(rgba, rgba_req, seed=9)
+    assert "RGBA" in rgba_graph["4"]["inputs"]["prompt"]
+    assert "transparent background" in rgba_graph["4"]["inputs"]["prompt"]
+
+    # 4. End-to-end mock job for Qwen-Image-2.1 T2I
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, provider_override=MockColabProvider(step_delay_sec=0.01))
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/media/jobs",
+            json={
+                "workflow_id": "qwen-image-2.1-t2i",
+                "prompt": "quiet documentary photograph of a neighborhood laundromat",
                 "run_once": True,
             },
         )

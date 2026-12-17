@@ -50,6 +50,51 @@ models:
       drafter_repo: Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
       drafter_file: GLM-5.3-Flash-DFlash2-Q4_K_M.gguf
 
+  - slug: inkling-2-mini-iq3s
+    name: Inkling 2 Mini Uncensored (GSQ-RCO IQ3_S · Maya IK2)
+    hf_repo: alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF
+    engine: maya
+    recommended_gpu: L4
+    size_gb: 12.1
+    min_vram_gb: 24
+    default_ctx: 131072
+    max_ctx: 262144
+    storage_policy: ephemeral_hf
+    description: Thinking Machines 26B looped MoE 100% resident in 24 GB VRAM (~125 tok/s plain, ~184-190 tok/s with DSpark, runtime --ablate) on Colab L4/A100/G4.
+    engine_config:
+      maya_variant: ik2
+      maya_repo: https://github.com/alesha-pro/maya-inkling-mini.git
+      gguf_file: Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
+      drafter_repo: alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF
+      drafter_file: dspark-Inkling-2-Mini-Q8_0.gguf
+      ablate_repo: alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF
+      ablate_file: refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf
+      ablate_default: "on"
+      kv_type: fp8
+      draft_ctx: 65536
+      session_cache_gb: 8
+
+  - slug: inkling-2-mini-ud-q4
+    name: Inkling 2 Mini (Unsloth UD-Q4_K_XL · Maya IK2)
+    hf_repo: unsloth/Inkling-2-Mini-GGUF
+    engine: maya
+    recommended_gpu: L4
+    size_gb: 18.3
+    min_vram_gb: 24
+    default_ctx: 131072
+    max_ctx: 262144
+    storage_policy: ephemeral_hf
+    description: Unsloth UD-Q4_K_XL 26B looped MoE 100% resident in 24 GB VRAM (~124 tok/s plain, ~179 tok/s with DSpark) on Colab L4/A100/G4.
+    engine_config:
+      maya_variant: ik2
+      maya_repo: https://github.com/alesha-pro/maya-inkling-mini.git
+      gguf_file: Inkling-2-Mini-UD-Q4_K_XL.gguf
+      drafter_repo: alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF
+      drafter_file: dspark-Inkling-2-Mini-Q8_0.gguf
+      kv_type: fp8
+      draft_ctx: 65536
+      session_cache_gb: 8
+
   - slug: qwen3-32b-q4km
     name: Qwen3 32B (Q4_K_M GGUF)
     hf_repo: Qwen/Qwen3-32B-GGUF
@@ -232,6 +277,29 @@ models:
           hf_repo: Comfy-Org/Krea-2
           filename: vae/qwen_image_vae.safetensors
 
+  - slug: qwen-image-2.1-int8
+    name: Qwen-Image-2.1 (INT8 ConvRot · T2I / Edit / RGBA · ZH/EN)
+    hf_repo: Comfy-Org/Qwen-Image-2.1
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 17.3
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Official Qwen-Image-2.1 INT8 ConvRot (17.3 GB) with Qwen3-VL 8B for Text-to-Image, 2K, instruction image editing, and native RGBA transparent PNGs on L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: diffusion_models/qwen_image_2.1_int8_convrot.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: text_encoders/qwen3vl_8b_int8_convrot.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: vae/qwen_image_2.1_vae_bf16.safetensors
+
   - slug: krea2-raw-fp8
     name: Krea-2 Raw (FP8 · Best for LoRAs · ZH/EN)
     hf_repo: Comfy-Org/Krea-2
@@ -254,3 +322,26 @@ models:
         - subfolder: vae
           hf_repo: Comfy-Org/Krea-2
           filename: vae/qwen_image_vae.safetensors
+
+  - slug: qwen-image-2.1-int8
+    name: Qwen-Image-2.1 (INT8 ConvRot · T2I / Edit / RGBA · ZH/EN)
+    hf_repo: Comfy-Org/Qwen-Image-2.1
+    engine: comfyui
+    recommended_gpu: L4
+    size_gb: 17.3
+    min_vram_gb: 24
+    default_ctx: 4096
+    max_ctx: 4096
+    storage_policy: ephemeral_hf
+    description: Official Qwen-Image-2.1 INT8 ConvRot (17.3 GB) with Qwen3-VL 8B for Text-to-Image, 2K, instruction image editing, and native RGBA transparent PNGs on L4/A100/G4.
+    engine_config:
+      weights:
+        - subfolder: diffusion_models
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: diffusion_models/qwen_image_2.1_int8_convrot.safetensors
+        - subfolder: text_encoders
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: text_encoders/qwen3vl_8b_int8_convrot.safetensors
+        - subfolder: vae
+          hf_repo: Comfy-Org/Qwen-Image-2.1
+          filename: vae/qwen_image_2.1_vae_bf16.safetensors

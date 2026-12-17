@@ -126,6 +126,7 @@ def test_llamacpp_and_vllm_scripts_and_comfyui_held() -> None:
     )
     assert "vllm serve" in vllm_script
     assert "--quantization fp8" in vllm_script
+    assert "--enable-prefix-caching" in vllm_script
 
     comfy_runner = get_engine_runner(EngineType.COMFYUI)
     comfy_model = ModelRecord(
@@ -697,3 +698,93 @@ def test_doctor_detects_expired_rclone_token(
     assert drive_check.ok is False
     assert drive_check.version == "token expired"
     assert drive_check.install_hint == "rclone config reconnect gdrive:"
+
+
+def test_maya_ik2_script_dynamic_sm_dspark_ablate_and_session_cache() -> None:
+    """Verify Maya IK2 builds for dynamic sm_80+, enables DSpark/ablate/session cache, and respects --parallel."""
+    runner = get_engine_runner(EngineType.MAYA)
+    ik2_model = ModelRecord(
+        slug="inkling-2-mini-iq3s",
+        name="Inkling 2 Mini Uncensored (GSQ-RCO IQ3_S)",
+        hf_repo="alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+        engine=EngineType.MAYA,
+        recommended_gpu=GpuTier.L4,
+        size_gb=12.1,
+        min_vram_gb=24,
+        default_ctx=131072,
+        max_ctx=262144,
+        storage_policy=StoragePolicy.EPHEMERAL_HF,
+        engine_config={
+            "maya_variant": "ik2",
+            "maya_repo": "https://github.com/alesha-pro/maya-inkling-mini.git",
+            "gguf_file": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+            "drafter_repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+            "drafter_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+            "ablate_repo": "alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF",
+            "ablate_file": "refusal-directions/Inkling-2-Mini-GSQ-RCO-IQ3_S-refusal-direction.gguf",
+            "ablate_default": "on",
+            "kv_type": "fp8",
+            "draft_ctx": 65536,
+            "session_cache_gb": 8,
+        },
+    )
+
+    script = runner.build_launch_script(
+        model=ik2_model,
+        context_length=131072,
+        remote_port=8090,
+        use_drive_cache=True,
+        save_to_drive=False,
+        drive_helpers_sh="# drive helpers",
+    )
+    assert 'BIN_CACHE_KEY="bins/maya-ik2-sm$GPU_CC"' in script
+    assert 'if [ "$GPU_CC" -lt 80 ]' in script
+    assert '-DCMAKE_CUDA_ARCHITECTURES="$GPU_CC"' in script
+    assert "--target maya-ik2" in script
+    assert "strata_tokenizer.py" in script
+    assert "dspark-Inkling-2-Mini-Q8_0.gguf" in script
+    assert '"--ablate"' in script
+    assert '"IK2_KV": "fp8"' in script
+    assert '"IK2_DRAFT_CTX": "65536"' in script
+    assert '"IK2_SESSION_CACHE_GB": "8"' in script
+    assert "/content/maya-inkling-mini/serve/server.py" in script
+    assert "exl3_pack.py" not in script
+
+    # Parallel batching mode (>1) must pass --parallel and omit IK2_SESSION_CACHE_GB
+    parallel_model = ik2_model.model_copy(
+        update={"engine_config": {**ik2_model.engine_config, "parallel": 4}}
+    )
+    parallel_script = runner.build_launch_script(
+        model=parallel_model,
+        context_length=131072,
+        remote_port=8090,
+        use_drive_cache=False,
+        save_to_drive=False,
+        drive_helpers_sh="",
+    )
+    assert '"--parallel"' in parallel_script
+    assert '"4"' in parallel_script
+    assert "IK2_SESSION_CACHE_GB" not in parallel_script
+
+
+def test_vllm_prefix_caching_opt_out() -> None:
+    """Verify vLLM enables prefix caching by default and allows opt-out via engine_config."""
+    vllm_runner = get_engine_runner(EngineType.VLLM)
+    vllm_model = ModelRecord(
+        slug="qwen3-32b-fp8-vllm",
+        name="Qwen3 FP8",
+        hf_repo="Qwen/Qwen3-32B-FP8",
+        engine=EngineType.VLLM,
+        recommended_gpu=GpuTier.G4,
+        engine_config={"quantization": "fp8", "enable_prefix_caching": False},
+    )
+    script = vllm_runner.build_launch_script(
+        model=vllm_model,
+        context_length=65536,
+        remote_port=8090,
+        use_drive_cache=False,
+        save_to_drive=False,
+        drive_helpers_sh="",
+    )
+    assert "--enable-prefix-caching" not in script
+    assert "--quantization fp8" in script

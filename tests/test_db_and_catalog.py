@@ -25,6 +25,9 @@ def test_wal_and_builtin_catalog_seeding(tmp_path: Path) -> None:
     models = db.list_models()
     slugs = {m.slug for m in models}
     assert "glm-5.3-flash-2.51bpw" in slugs
+    assert "inkling-2-mini-iq3s" in slugs
+    assert "inkling-2-mini-ud-q4" in slugs
+    assert "qwen-image-2.1-int8" in slugs
     assert "qwen3-32b-q4km" in slugs
 
     # Built-in models cannot be deleted via delete_custom_model
