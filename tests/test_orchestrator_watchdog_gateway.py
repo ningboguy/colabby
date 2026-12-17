@@ -182,3 +182,174 @@ def test_watchdog_idle_auto_stop_and_cpu_prep(tmp_path: Path) -> None:
         final_sess = client.get(f"/api/sessions/{sid}").json()["session"]
         assert final_sess["status"] == "stopped"
         assert "Idle auto-stop" in final_sess["status_detail"]
+
+
+def test_gateway_auto_clamps_max_tokens_on_context_length_exceeded(tmp_path: Path) -> None:
+    """Verify gateway catches Maya/vLLM 400 context_length_exceeded and retries with clamped max_tokens."""
+    import json
+    from typing import Any, AsyncIterator
+
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, StreamingResponse
+    from starlette.routing import Route
+
+    from colabby.gateway.proxy import _clamp_max_tokens_for_context_error
+
+    # Unit checks for helper
+    maya_err = json.dumps(
+        {
+            "type": "invalid_request_error",
+            "message": (
+                "maximum context length is 131072 tokens; "
+                "prompt (11271 tokens) + max tokens (128000) exceeds the context; "
+                "requests are never truncated"
+            ),
+            "code": "context_length_exceeded",
+        }
+    ).encode("utf-8")
+    clamped = _clamp_max_tokens_for_context_error(
+        {"model": "inkling-2-mini-iq3s", "max_tokens": 128000, "max_completion_tokens": 128000},
+        maya_err,
+        131072,
+    )
+    assert clamped is not None
+    assert clamped["max_tokens"] == 131072 - 11271 - 16
+    assert clamped["max_completion_tokens"] == 131072 - 11271 - 16
+
+    # Prompt itself larger than context must NOT retry
+    overlong_err = b'{"code":"context_length_exceeded","message":"maximum context length is 131072 tokens; prompt (140000 tokens) + max tokens (1024) exceeds the context"}'
+    assert (
+        _clamp_max_tokens_for_context_error({"max_tokens": 1024}, overlong_err, 131072) is None
+    )
+
+    # End-to-end streaming + non-streaming OpenAI & Anthropic gateway retry
+    seen_max_tokens: list[int] = []
+
+    async def handle_chat(request: Request) -> Any:
+        body = await request.json()
+        req_max = int(body.get("max_tokens") or 0)
+        seen_max_tokens.append(req_max)
+        if 11271 + req_max > 131072:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "type": "invalid_request_error",
+                    "message": (
+                        f"maximum context length is 131072 tokens; "
+                        f"prompt (11271 tokens) + max tokens ({req_max}) exceeds the context; "
+                        "requests are never truncated"
+                    ),
+                    "code": "context_length_exceeded",
+                },
+            )
+        if body.get("stream"):
+
+            async def gen() -> AsyncIterator[str]:
+                chunk = {
+                    "id": "chatcmpl-clamped",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "inkling-2-mini-iq3s",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": f"ok:{req_max}"},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                done_chunk = {
+                    "id": "chatcmpl-clamped",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "inkling-2-mini-iq3s",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(done_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        return JSONResponse(
+            {
+                "id": "chatcmpl-clamped",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "inkling-2-mini-iq3s",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": f"ok:{req_max}"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 11271, "completion_tokens": 4, "total_tokens": 11275},
+            }
+        )
+
+    cfg = _make_settings(tmp_path)
+    provider = MockColabProvider(step_delay_sec=0.01)
+    app = create_app(cfg, provider_override=provider, watchdog_poll_sec=60.0)
+
+    with TestClient(app) as client:
+        start_resp = client.post(
+            "/api/sessions/start",
+            json={"model_slug": "inkling-2-mini-iq3s", "context_length": 131072},
+        )
+        assert start_resp.status_code == 200
+        sid = start_resp.json()["session"]["id"]
+        for _ in range(50):
+            if client.get(f"/api/sessions/{sid}").json()["session"]["status"] == "running":
+                break
+            import time
+
+            time.sleep(0.05)
+
+        # Swap in strict Maya-like upstream mock app
+        app.state.ctx.orchestrator.tunnel.mock_app = Starlette(
+            routes=[Route("/v1/chat/completions", handle_chat, methods=["POST"])]
+        )
+
+        # 1. OpenAI non-streaming
+        r1 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "inkling-2-mini-iq3s",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000,
+                "stream": False,
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["choices"][0]["message"]["content"] == "ok:119785"
+
+        # 2. OpenAI streaming
+        r2 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "inkling-2-mini-iq3s",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000,
+                "stream": True,
+            },
+        )
+        assert r2.status_code == 200
+        assert "ok:119785" in r2.text
+
+        # 3. Anthropic streaming (/v1/messages)
+        r3 = client.post(
+            "/v1/messages",
+            headers={"x-colabby-translate-anthropic": "1"},
+            json={
+                "model": "inkling-2-mini-iq3s",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000,
+                "stream": True,
+            },
+        )
+        assert r3.status_code == 200
+        assert "ok:119785" in r3.text
+
+        assert seen_max_tokens == [128000, 119785, 128000, 119785, 128000, 119785]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -23,10 +24,81 @@ if TYPE_CHECKING:
     from ..media.service import MediaService
 
 
+_CTX_MAX_RE = re.compile(r"maximum context length is\s+(\d+)\s+tokens?", re.IGNORECASE)
+_CTX_PROMPT_RES = (
+    # Project Maya: "prompt (11271 tokens) + max tokens (128000) exceeds the context"
+    re.compile(r"prompt\s*\(\s*(\d+)\s+tokens?\s*\)", re.IGNORECASE),
+    # vLLM: "11271 in the messages, 128000 in the completion" / "11271 input tokens"
+    re.compile(r"(\d+)\s+(?:in the messages|input tokens?)", re.IGNORECASE),
+)
+
+
+def _clamp_max_tokens_for_context_error(
+    payload: dict[str, Any],
+    err_bytes: bytes,
+    session_context_length: int = 0,
+) -> dict[str, Any] | None:
+    """Return a copy of `payload` with clamped max_tokens if upstream failed due to max_tokens overflow."""
+    token_keys = [
+        k
+        for k in ("max_tokens", "max_completion_tokens")
+        if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool) and payload[k] > 0
+    ]
+    if not token_keys:
+        return None
+
+    text = err_bytes.decode("utf-8", errors="replace")
+    low = text.lower()
+    if (
+        "context_length_exceeded" not in low
+        and "exceeds the context" not in low
+        and "maximum context length" not in low
+    ):
+        return None
+
+    max_match = _CTX_MAX_RE.search(text)
+    max_ctx = int(max_match.group(1)) if max_match else int(session_context_length or 0)
+    if max_ctx <= 0:
+        return None
+
+    prompt_tokens: int | None = None
+    for pattern in _CTX_PROMPT_RES:
+        m = pattern.search(text)
+        if m:
+            prompt_tokens = int(m.group(1))
+            break
+
+    if prompt_tokens is not None:
+        if prompt_tokens >= max_ctx:
+            return None
+        raw_avail = max_ctx - prompt_tokens
+        available = max(1, raw_avail - 16) if raw_avail > 32 else max(1, raw_avail)
+    else:
+        # Fallback when an engine reports context_length_exceeded without prompt token counts.
+        est_prompt = max(1024, len(json.dumps(payload)) // 3)
+        if est_prompt >= max_ctx:
+            return None
+        available = max(256, max_ctx - est_prompt)
+
+    clamped = dict(payload)
+    changed = False
+    for k in token_keys:
+        if int(payload[k]) > available:
+            clamped[k] = available
+            changed = True
+    return clamped if changed else None
+
+
 def _resolve_image_workflow(req_model: str) -> str:
     low = req_model.strip().lower()
     if not low:
         return "flux-schnell-t2i"
+    if "qwen" in low and "edit" in low:
+        return "qwen-image-2.1-edit"
+    if "qwen" in low and "rgba" in low:
+        return "qwen-image-2.1-rgba"
+    if "qwen" in low:
+        return "qwen-image-2.1-t2i"
     if "krea" in low and "raw" in low:
         return "krea2-raw-t2i"
     if "krea" in low:
@@ -136,6 +208,26 @@ def create_gateway_router(
             req = client.build_request("POST", upstream_path, content=raw_body, headers=headers)
             try:
                 upstream = await client.send(req, stream=True)
+                if upstream.status_code == 400 and parsed:
+                    err_bytes = await upstream.aread()
+                    await upstream.aclose()
+                    clamped = _clamp_max_tokens_for_context_error(
+                        parsed, err_bytes, sess.context_length
+                    )
+                    if clamped is not None:
+                        retry_body = json.dumps(clamped).encode("utf-8")
+                        retry_req = client.build_request(
+                            "POST", upstream_path, content=retry_body, headers=headers
+                        )
+                        upstream = await client.send(retry_req, stream=True)
+                    else:
+                        orchestrator.end_request(sess.id)
+                        await client.aclose()
+                        return Response(
+                            content=err_bytes,
+                            status_code=400,
+                            media_type=upstream.headers.get("content-type", "application/json"),
+                        )
             except httpx.HTTPError as exc:
                 orchestrator.end_request(sess.id)
                 await client.aclose()
@@ -165,6 +257,15 @@ def create_gateway_router(
                     timeout=httpx.Timeout(300.0, connect=10.0)
                 ) as client:
                     upstream = await client.post(upstream_path, content=raw_body, headers=headers)
+                    if upstream.status_code == 400 and parsed:
+                        clamped = _clamp_max_tokens_for_context_error(
+                            parsed, upstream.content, sess.context_length
+                        )
+                        if clamped is not None:
+                            retry_body = json.dumps(clamped).encode("utf-8")
+                            upstream = await client.post(
+                                upstream_path, content=retry_body, headers=headers
+                            )
                     return Response(
                         content=upstream.content,
                         status_code=upstream.status_code,
@@ -228,6 +329,25 @@ def create_gateway_router(
             req = client.build_request("POST", "/v1/chat/completions", json=oai_req)
             try:
                 upstream = await client.send(req, stream=True)
+                if upstream.status_code == 400:
+                    err_bytes = await upstream.aread()
+                    await upstream.aclose()
+                    clamped = _clamp_max_tokens_for_context_error(
+                        oai_req, err_bytes, sess.context_length
+                    )
+                    if clamped is not None:
+                        retry_req = client.build_request(
+                            "POST", "/v1/chat/completions", json=clamped
+                        )
+                        upstream = await client.send(retry_req, stream=True)
+                    else:
+                        orchestrator.end_request(sess.id)
+                        await client.aclose()
+                        return Response(
+                            content=err_bytes,
+                            status_code=400,
+                            media_type="application/json",
+                        )
             except httpx.HTTPError as exc:
                 orchestrator.end_request(sess.id)
                 await client.aclose()
@@ -269,6 +389,12 @@ def create_gateway_router(
                     timeout=httpx.Timeout(300.0, connect=10.0)
                 ) as client:
                     upstream = await client.post("/v1/chat/completions", json=oai_req)
+                    if upstream.status_code == 400:
+                        clamped = _clamp_max_tokens_for_context_error(
+                            oai_req, upstream.content, sess.context_length
+                        )
+                        if clamped is not None:
+                            upstream = await client.post("/v1/chat/completions", json=clamped)
                     if upstream.status_code >= 400:
                         return Response(
                             content=upstream.content,
@@ -315,12 +441,16 @@ def create_gateway_router(
         req_model = str(body.get("model") or "")
         workflow_id = _resolve_image_workflow(req_model)
         default_steps = (
-            24
-            if workflow_id == "krea2-raw-t2i"
+            40
+            if workflow_id.startswith("qwen-image-2.1-")
             else (
-                8
-                if workflow_id == "krea2-turbo-t2i"
-                else (20 if workflow_id == "flux-dev-t2i" else 4)
+                24
+                if workflow_id == "krea2-raw-t2i"
+                else (
+                    8
+                    if workflow_id == "krea2-turbo-t2i"
+                    else (20 if workflow_id == "flux-dev-t2i" else 4)
+                )
             )
         )
         steps = int(body.get("steps") or default_steps)
